@@ -2200,6 +2200,13 @@ fn decorations<'a>(
     (roman, trans)
 }
 
+#[derive(Clone, Copy)]
+struct DecorationCache {
+    inputs: u64,
+    layout: u64,
+    key: u64,
+}
+
 fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
     let style = app.lyric_prefs.style(app.look());
     let accent = app.accent_color();
@@ -2209,8 +2216,9 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
-    let (roman, trans) = decorations(app.show_roman, app.show_trans, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
-    let key = {
+    let extras = app.lyrics_extras.as_ref().filter(|(v, source, target, _)| v == id && source == lyrics.provider.key() && target == &app.lyric_prefs.target);
+    let viewport = ui.ctx().content_rect();
+    let inputs = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
@@ -2218,14 +2226,66 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
         app.lyric_prefs.look.hash(&mut h);
-                for r in &roman {
-            match r {
-                Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),
-                None => 0u8.hash(&mut h),
-            }
+        app.lyric_prefs.target.hash(&mut h);
+        app.show_roman.hash(&mut h);
+        app.show_trans.hash(&mut h);
+        app.lyric_prefs.text_scale.to_bits().hash(&mut h);
+        app.lyric_prefs.deco_scale.to_bits().hash(&mut h);
+        app.lyric_prefs.weight.map(|weight| weight as u8).hash(&mut h);
+        theme::light().hash(&mut h);
+        theme::text().hash(&mut h);
+        app.accent_color().hash(&mut h);
+        (lyrics as *const Lyrics as usize).hash(&mut h);
+        (lyrics.lines.as_ptr() as usize).hash(&mut h);
+        lyrics.lines.len().hash(&mut h);
+        if let Some((_, _, _, extras)) = extras {
+            (extras as *const crate::translate::Extras as usize).hash(&mut h);
+            (extras.roman.as_ptr() as usize).hash(&mut h);
+            extras.roman.len().hash(&mut h);
+            (extras.trans.as_ptr() as usize).hash(&mut h);
+            extras.trans.len().hash(&mut h);
         }
-        trans.hash(&mut h);
         h.finish()
+    };
+    let layout = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (style as *const _ as usize).hash(&mut h);
+        rect.width().to_bits().hash(&mut h);
+        rect.height().to_bits().hash(&mut h);
+        viewport.width().to_bits().hash(&mut h);
+        viewport.height().to_bits().hash(&mut h);
+        narrow.hash(&mut h);
+        app.fullscreen.hash(&mut h);
+        app.lyric_prefs.text_scale.to_bits().hash(&mut h);
+        app.lyric_prefs.deco_scale.to_bits().hash(&mut h);
+        app.lyric_prefs.weight.map(|weight| weight as u8).hash(&mut h);
+        theme::fonts_generation().hash(&mut h);
+        ui.ctx().fonts(|fonts| fonts.font_atlas_fill_ratio().to_bits()).hash(&mut h);
+        h.finish()
+    };
+    let cache_id = egui::Id::unique("now-playing-lyrics-decorations");
+    let cached = ui.ctx().data(|d| d.get_temp::<DecorationCache>(cache_id));
+    let (roman, trans, key) = if let Some(cached) = cached.filter(|c| c.inputs == inputs && c.layout == layout) {
+        (Vec::new(), Vec::new(), cached.key)
+    } else {
+        let (roman, trans) = decorations(app.show_roman, app.show_trans, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            inputs.hash(&mut h);
+            for r in &roman {
+                match r {
+                    Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),
+                    None => 0u8.hash(&mut h),
+                }
+            }
+            trans.hash(&mut h);
+            h.finish()
+        };
+        // Keep the caller's input fingerprint and the key used by karaoke's layout cache.
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, DecorationCache { inputs, layout, key }));
+        (roman, trans, key)
     };
     let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: app.lyric_prefs.weight, deco_scale: app.lyric_prefs.deco_scale, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
     let fullscreen = app.fullscreen;
