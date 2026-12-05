@@ -2,6 +2,7 @@
 //! (see `lists`), and what arrives.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use crate::backend::{Collection, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
@@ -13,6 +14,31 @@ use super::queue::{Entry, QueueFill, Row};
 use super::{App, Dialog};
 
 impl App {
+    /// The picker rows, keyed by every value that affects their order or match result.
+    pub(super) fn playlist_picker_rows(&self, query: &str, mut cache: Option<PlaylistPickerCache>) -> PlaylistPickerCache {
+        let cards = self.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        query.hash(&mut hasher);
+        self.pinned.hash(&mut hasher);
+        for card in cards {
+            card.title.hash(&mut hasher);
+            match &card.target {
+                Target::Playlist(id) => id.hash(&mut hasher),
+                _ => None::<&str>.hash(&mut hasher),
+            }
+        }
+        let key = hasher.finish();
+        if let Some(rows) = cache.as_mut().filter(|rows| rows.key == key) {
+            return std::mem::replace(rows, PlaylistPickerCache { key, indices: Vec::new() });
+        }
+        let indices = pinned_first(&self.pinned, cards, 0..cards.len())
+            .into_iter()
+            .filter(|&i| matches!(&cards[i].target, Target::Playlist(id) if id.starts_with("PL")))
+            .filter(|&i| query.trim().is_empty() || super::find::has_words(&cards[i].title, query))
+            .collect();
+        PlaylistPickerCache { key, indices }
+    }
+
     /// What the queue was started from, while the song playing is one of it: what kind
     /// of thing it is, its name, and where it opens.
     pub(super) fn playing_from(&self) -> Option<(&'static str, String, Target)> {
@@ -534,6 +560,11 @@ impl App {
         }
         ids.into_iter().collect()
     }
+}
+
+pub(super) struct PlaylistPickerCache {
+    key: u64,
+    pub(super) indices: Vec<usize>,
 }
 
 /// A card's subtitle ("Suko • 4 tracks") counting `n` instead, when it has a count and
