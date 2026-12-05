@@ -2,6 +2,7 @@
 //! found by typing a few letters of them.
 
 use egui::{Align2, Key, Modifiers, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
+use std::hash::{Hash, Hasher};
 
 use crate::model::{Target, Thumb};
 use crate::theme::{self, icon};
@@ -23,6 +24,8 @@ pub(super) struct Palette {
     keys: (bool, bool, bool, bool, bool),
     /// The commands run lately, most recent first: for this run of the app only.
     recent: Vec<Command>,
+    entries: Option<(u64, Vec<Entry>)>,
+    results: Option<(String, u64, Vec<Command>, Vec<Entry>)>,
 }
 
 fn id() -> egui::Id {
@@ -79,6 +82,7 @@ impl Group {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     cmd: Command,
     group: Group,
@@ -88,6 +92,7 @@ struct Entry {
     glyph: char,
     /// A playlist's cover, shown instead of the glyph.
     cover: Vec<Thumb>,
+    accessible_name: String,
 }
 
 /// Settings' categories and sections, by their titles. One named as its category opens
@@ -157,7 +162,7 @@ pub(super) fn shortcut(app: &mut App, ctx: &egui::Context) {
 /// Everything it offers right now.
 fn entries(app: &App) -> Vec<Entry> {
     let mut out = Vec::new();
-    let mut add = |group, cmd, label: &str, detail, glyph| out.push(Entry { cmd, group, label: label.to_owned(), detail, glyph, cover: Vec::new() });
+    let mut add = |group, cmd, label: &str, detail, glyph| out.push(Entry { cmd, group, label: label.to_owned(), detail, glyph, cover: Vec::new(), accessible_name: String::new() });
     for (_, page) in START_PAGES {
         // Not the account's Library signed out, nor Podcasts hidden.
         if start_page(&page, app.logged_in, app.show_podcasts) == page {
@@ -222,7 +227,44 @@ fn entries(app: &App) -> Vec<Entry> {
     for (e, c) in out.iter_mut().filter(|e| e.group == Group::Playlists).zip(lists) {
         e.cover = c.thumbs.clone();
     }
+    for e in &mut out {
+        e.accessible_name = [&e.label, e.detail, e.group.label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    }
     out
+}
+
+/// A cheap cache key over the fields that affect the available commands and their labels.
+/// The playlist scan only hashes borrowed values; thumbnails are cloned only on a miss.
+fn fingerprint(app: &App) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.logged_in.hash(&mut h);
+    app.show_podcasts.hash(&mut h);
+    app.current().is_some().hash(&mut h);
+    app.playing().hash(&mut h);
+    app.fullscreen.hash(&mut h);
+    app.queue.shuffled().hash(&mut h);
+    (app.queue.repeat as u8).hash(&mut h);
+    app.queue_shown().hash(&mut h);
+    app.heard_liked().hash(&mut h);
+    app.jam.active().hash(&mut h);
+    app.jam.is_host().hash(&mut h);
+    app.pinned.hash(&mut h);
+    let cards = app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref()).unwrap_or_default();
+    for c in cards.iter().filter(|c| !matches!(c.target, Target::Song(_))) {
+        c.title.hash(&mut h);
+        match &c.target {
+            Target::Playlist(id) => { 1_u8.hash(&mut h); id.hash(&mut h); }
+            Target::Album(id) => { 2_u8.hash(&mut h); id.hash(&mut h); }
+            Target::Artist(id) => { 3_u8.hash(&mut h); id.hash(&mut h); }
+            Target::Song(_) => {}
+        }
+        for thumb in &c.thumbs {
+            thumb.url.hash(&mut h);
+            thumb.width.hash(&mut h);
+            thumb.height.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// How well `query` matches `text`, ignoring case: each of its words has its letters in
@@ -280,11 +322,13 @@ fn rank(entries: Vec<Entry>, query: &str, recent: &[Command]) -> Vec<Entry> {
 
 /// What it lists for `query`, with searching for it last.
 fn results(entries: Vec<Entry>, query: &str, recent: &[Command]) -> Vec<Entry> {
-    let mut list = rank(entries, query, recent);
     let query = query.trim();
+    // With no query, preserve the listed group order and avoid both ranking sorts.
+    let mut list = if query.is_empty() { entries } else { rank(entries, query, recent) };
     if !query.is_empty() {
         let label = tr!("palette-search-for", query = query);
-        list.push(Entry { cmd: Command::Search(query.to_owned()), group: Group::Search, label, detail: "", glyph: icon::SEARCH, cover: Vec::new() });
+        let accessible_name = [label.as_str(), Group::Search.label()].join(", ");
+        list.push(Entry { cmd: Command::Search(query.to_owned()), group: Group::Search, label, detail: "", glyph: icon::SEARCH, cover: Vec::new(), accessible_name });
     }
     list
 }
@@ -293,10 +337,15 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     if !app.palette.open {
         return;
     }
-    let all = entries(app);
+    let state_key = fingerprint(app);
+    let refreshed_entries = app.palette.entries.as_ref().is_none_or(|(key, _)| *key != state_key).then(|| entries(app));
     let protect_unlike = app.heard_liked() && app.rating_settings.confirm_unlike;
     let unlike_target = egui::Id::unique((app.playing_id(), app.generation));
     let p = &mut app.palette;
+    if let Some(entries) = refreshed_entries {
+        p.entries = Some((state_key, entries));
+        p.results = None;
+    }
     let (up, down, enter, esc, enter_started) = std::mem::take(&mut p.keys);
     let screen = ctx.content_rect();
     widgets::modal_extras(ctx, id());
@@ -327,7 +376,11 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             p.selected = 0;
         }
         // Ranked after the text box takes this frame's typing: Enter runs what's shown.
-        let list = results(all, &p.query, &p.recent);
+        if p.results.as_ref().is_none_or(|(query, key, recent, _)| query != &p.query || *key != state_key || recent != &p.recent) {
+            let list = results(p.entries.as_ref().unwrap().1.clone(), &p.query, &p.recent);
+            p.results = Some((p.query.clone(), state_key, p.recent.clone(), list));
+        }
+        let list = &p.results.as_ref().unwrap().3;
         let n = list.len();
         p.selected = p.selected.min(n.saturating_sub(1));
         if n > 0 && down {
@@ -380,7 +433,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-        (edit.id, chosen, run.and_then(|i| list.into_iter().nth(i)))
+        (edit.id, chosen, run.and_then(|i| list.get(i).map(|e| e.cmd.clone())))
     });
     // Screen readers hear the row picked with the arrows, while the text box keeps the focus.
     let (edit, chosen, run) = modal.inner;
@@ -393,15 +446,16 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     if esc || modal.backdrop_response.clicked() {
         app.palette.open = false;
     }
-    let Some(entry) = run else { return };
+    let Some(cmd) = run else { return };
     let p = &mut app.palette;
     p.open = false;
-    if !matches!(entry.cmd, Command::Search(_)) {
-        p.recent.retain(|c| *c != entry.cmd);
-        p.recent.insert(0, entry.cmd.clone());
+    if !matches!(cmd, Command::Search(_)) {
+        p.recent.retain(|c| *c != cmd);
+        p.recent.insert(0, cmd.clone());
         p.recent.truncate(RECENT);
+        p.results = None;
     }
-    run_command(app, ctx, entry.cmd);
+    run_command(app, ctx, cmd);
     ctx.request_repaint();
 }
 
@@ -412,12 +466,11 @@ fn heading(ui: &mut Ui, label: &str) {
 
 fn row(ui: &mut Ui, e: &Entry, selected: bool, unlike: Option<egui::Id>, enter_pressed: Option<bool>) -> (egui::Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-    let name = [e.label.as_str(), e.detail, e.group.label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
         return (resp, false);
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &e.accessible_name));
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.1);
     if s > 0.0 {
         ui.painter().rect_filled(rect, 8.0, theme::glass(0.10 * s));
@@ -510,7 +563,7 @@ mod tests {
     use super::*;
 
     fn entry(group: Group, label: &str) -> Entry {
-        Entry { cmd: Command::Search(label.to_owned()), group, label: label.to_owned(), detail: "", glyph: icon::PLAY, cover: Vec::new() }
+        Entry { cmd: Command::Search(label.to_owned()), group, label: label.to_owned(), detail: "", glyph: icon::PLAY, cover: Vec::new(), accessible_name: label.to_owned() }
     }
 
     fn labels(list: &[Entry]) -> Vec<&str> {
