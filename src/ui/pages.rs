@@ -197,6 +197,10 @@ fn offline(app: &mut App, ui: &mut Ui) {
 /// A page's main Play button. Shows Pause while this page's album / playlist / artist
 /// is playing, and toggles instead of restarting when it's already loaded.
 fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Track], find: &ListFind, page: &Page) {
+    play_pill_with(ui, acts, target, find, page, || tracks.to_vec());
+}
+
+fn play_pill_with(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, find: &ListFind, page: &Page, tracks: impl FnOnce() -> Vec<Track>) {
     let active = widgets::active_state(ui, target);
     let (label, glyph) = if active == Some(true) { (crate::tr!("ui-pause"), icon::PAUSE) } else { (crate::tr!("ui-play"), icon::PLAY) };
     // Under the button, placed once the button has said where it is.
@@ -210,8 +214,11 @@ fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Tra
     if resp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !tracks.is_empty() {
-            acts.push(play_all(find, page, tracks));
+        } else {
+            let tracks = tracks();
+            if !tracks.is_empty() {
+                acts.push(play_all(find, page, &tracks));
+            }
         }
     }
 }
@@ -286,22 +293,23 @@ struct ListCtx<'a> {
     movable: bool,
     page: &'a Page,
     own: bool,
+    revision: u64,
 }
 
 /// A long song list; only the rows on screen are built. Clicking one plays `tracks` from it,
 /// or picks it while selecting: Ctrl-click picks one song, Shift-click a run of them.
 #[allow(clippy::too_many_arguments)]
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, acts: &mut Vec<Action>) {
-    let ListCtx { sel, find, drag, movable, page, own } = cx;
-    let shown = find.rows(page, tracks);
+    let ListCtx { sel, find, drag, movable, page, own, revision } = cx;
+    let shown = find.rows_with_rev(page, tracks, revision);
     let selecting = sel.on(page);
     let mods = ui.input(|i| i.modifiers);
-    let plays_col = tracks.iter().any(|t| t.plays.is_some());
+    let plays_col = find.has_plays_with_rev(page, tracks, revision);
     // Only the whole list in its own order has an order to change. Hidden explicit songs
     // aside: rows are dragged among the ones on show, then counted back in the whole list.
     let reordered = find.reordered(page);
     let movable = movable && !selecting && !find.searching(page) && !reordered;
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // Rows on show changing mid-drag (find typed into) make it another list: the drag ends.
     let (drag_list, top) = (egui::Id::unique(("list", page)).with(&shown), ui.cursor().top());
     let g = arrive::group(ui, ("list", page));
@@ -344,35 +352,35 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
 
 /// The Sort button and the box that narrow a page's song list, against the right edge of
 /// its row of buttons.
-fn find_box_right(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track]) {
-    find_tools(ui, find, sel, page, tracks, &[], false, false, &mut Vec::new(), true);
+fn find_box_right(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], revision: u64) {
+    find_tools(ui, find, sel, page, tracks, revision, &[], false, false, &mut Vec::new(), true);
 }
 
 /// The Sort button, then the find box; `right`: against the right edge of the row. Your own
 /// playlist (`saved` has its orders) gets YouTube Music's Sort, the rest the app's own;
 /// `busy`: it can't be sorted for now; `sorting`: because a sort of it is under way.
 #[allow(clippy::too_many_arguments)]
-fn find_tools(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], saved: &[PlaylistSort], busy: bool, sorting: bool, acts: &mut Vec<Action>, right: bool) {
+fn find_tools(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], revision: u64, saved: &[PlaylistSort], busy: bool, sorting: bool, acts: &mut Vec<Action>, right: bool) {
     let layout = if right { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     // A row of its own height: on a line of its own (under the page's buttons) the rest of
     // the page's height would be taken, with the row centred in it.
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), layout, |ui| {
         if right {
-            find_field(ui, find, sel, page, tracks);
+            find_field(ui, find, sel, page, tracks, revision);
         }
         match page {
             Page::Playlist(id) if !saved.is_empty() => saved_sort_pill(ui, find, page, id, saved, busy, sorting, acts),
             _ => sort_pill(ui, find, page),
         }
         if !right {
-            find_field(ui, find, sel, page, tracks);
+            find_field(ui, find, sel, page, tracks, revision);
         }
     });
 }
 
 /// What's looked for changing leaves no picks behind that can't be seen.
-fn find_field(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track]) {
-    if find.show(ui, page, tracks) && sel.page.as_ref() == Some(page) {
+fn find_field(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], revision: u64) {
+    if find.show(ui, page, tracks, revision) && sel.page.as_ref() == Some(page) {
         sel.rows.clear();
         sel.anchor = None;
     }
@@ -465,16 +473,16 @@ fn select_pill(ui: &mut Ui, sel: &mut Selection, page: &Page) {
 }
 
 /// The songs a page lists, and whether they're your own playlist's.
-fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
+fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool, u64)> {
     match page {
         Page::Album(id) | Page::Playlist(id) => {
-            app.opened(id).map(|o| &o.c).map(|c| (c.tracks.as_slice(), app.logged_in && c.owned && !c.is_album))
+            app.opened(id).map(|o| (&o.c.tracks[..], app.logged_in && o.c.owned && !o.c.is_album, o.revision))
         }
-        Page::Library(LibTab::Songs) => app.opened(super::LIKED_MUSIC).map(|o| (o.c.tracks.as_slice(), false)),
-        Page::Library(LibTab::Saved) => app.opened(super::LIBRARY_SONGS).map(|o| (o.c.tracks.as_slice(), false)),
-        Page::Library(LibTab::History) => app.history.as_deref().map(|h| (h, false)),
-        Page::Library(LibTab::Uploads) => app.uploads.as_deref().map(|u| (u, false)),
-        Page::Library(LibTab::Downloads) => app.downloads.as_deref().map(|d| (d, false)),
+        Page::Library(LibTab::Songs) => app.opened(super::LIKED_MUSIC).map(|o| (&o.c.tracks[..], false, o.revision)),
+        Page::Library(LibTab::Saved) => app.opened(super::LIBRARY_SONGS).map(|o| (&o.c.tracks[..], false, o.revision)),
+        Page::Library(LibTab::History) => app.history.as_deref().map(|h| (h, false, app.find.revision(page))),
+        Page::Library(LibTab::Uploads) => app.uploads.as_deref().map(|u| (u, false, app.find.revision(page))),
+        Page::Library(LibTab::Downloads) => app.downloads.as_deref().map(|d| (d, false, app.find.revision(page))),
         _ => None,
     }
 }
@@ -484,10 +492,10 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
     if !app.selection.on(page) {
         return;
     }
-    let Some((tracks, own)) = selectable(app, page) else { return };
+    let Some((tracks, own, revision)) = selectable(app, page) else { return };
     // With a list narrowed by find, "all" is what's on show.
-    let shown = app.find.rows(page, tracks);
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let shown = app.find.rows_with_rev(page, tracks, revision);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // In the order on screen.
     let picked: Vec<Track> = match &shown {
         Some(s) => s.iter().filter(|i| app.selection.rows.contains(i)).map(|&i| tracks[i].clone()).collect(),
@@ -551,7 +559,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
         let page = page.clone();
         app.selection.start(&page);
         if !all {
-            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.into_iter().collect());
+            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.iter().copied().collect());
         }
     }
     if done || !acts.is_empty() {
@@ -1031,7 +1039,8 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
     let list = egui::Id::unique(("search-all", section));
     let plays_col = found.iter().any(|t| t.plays.is_some());
     let g = arrive::group(ui, ("search-all", section));
-    for (i, t) in found.iter().copied().enumerate() {
+    widgets::visible_rows(ui, found.len(), |ui, i| {
+        let t = found[i];
         ui.push_id(i, |ui| {
             row_drag::grip(ui, drag, list, i, t);
             let o = RowOpts { pick, plays_col, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
@@ -1039,7 +1048,7 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
                 acts.push(search_play(t, pick, &current));
             }
         });
-    }
+    });
     row_drag::carry(ui, drag, list);
     // While there's another page, rows still to come end the list; the next page is
     // asked for once they're less than a screen away, one page at a time.
@@ -1344,12 +1353,12 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     });
                 });
                 if beside {
-                    find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, true);
+                    find_tools(ui, find, selection, page, tracks, o.revision, &c.sorts, busy, sorting, acts, true);
                 }
             });
             if !beside {
                 ui.add_space(10.0);
-                find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
+                find_tools(ui, find, selection, page, tracks, o.revision, &c.sorts, busy, sorting, acts, false);
             }
         });
     });
@@ -1359,7 +1368,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Only with all of it here and no load that would bring the old order back.
     // And in the custom order, not one of YouTube Music's sorts.
     let movable = own && o.complete && !app.lists.loading(id) && !matches!(id, "LM" | "SE") && c.sorts.iter().all(|s| !s.on || s.manual);
-    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own }, acts);
+    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own, revision: o.revision }, acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }
@@ -1445,8 +1454,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let subscribing = app.subscriptions.busy();
     let acts = &mut app.actions;
     let drag = &mut app.row_drag;
-    let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
-    let top = &top;
+    let top: Vec<&Track> = a.top.iter().filter(|t| rows.shows(t)).collect();
     // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
     // artist), whose page would be empty without them; an artist's page has its songs.
     let videos: Vec<&Card> = if top.is_empty() {
@@ -1454,14 +1462,10 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     } else {
         Vec::new()
     };
-    let header_tracks: Vec<Track> = if !top.is_empty() {
-        top.clone()
-    } else {
-        videos.iter().filter_map(|c| match &c.target {
-            Target::Song(t) => Some(t.clone()),
-            _ => None,
-        }).collect()
-    };
+    let header_first = top.first().copied().or_else(|| videos.iter().find_map(|c| match &c.target {
+        Target::Song(t) => Some(t),
+        _ => None,
+    }));
     // An artist of your uploads: all your songs by them, as on the website.
     let uploaded = crate::ytm::uploaded(id);
     // Hero banner fading into the page.
@@ -1501,11 +1505,18 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        play_pill(ui, acts, &Target::Artist(id.to_owned()), &header_tracks, &app.find, &app.page);
-        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !header_tracks.is_empty() {
-            acts.push(Action::Shuffle(header_tracks.clone()));
+        let find = &app.find;
+        let page = &app.page;
+        play_pill_with(ui, acts, &Target::Artist(id.to_owned()), find, page, || {
+            if !top.is_empty() { top.iter().map(|t| (**t).clone()).collect() }
+            else { videos.iter().filter_map(|c| match &c.target { Target::Song(t) => Some(t.clone()), _ => None }).collect() }
+        });
+        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && header_first.is_some() {
+            let tracks = if !top.is_empty() { top.iter().map(|t| (**t).clone()).collect() }
+                else { videos.iter().filter_map(|c| match &c.target { Target::Song(t) => Some(t.clone()), _ => None }).collect() };
+            acts.push(Action::Shuffle(tracks));
         }
-        if let Some(first) = header_tracks.first()
+        if let Some(first) = header_first
             && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
                 acts.push(radio(first, &a.mix));
             }
@@ -1542,22 +1553,33 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         row_drag::grip(ui, drag, list, i, t);
                         let o = RowOpts { plays_col: false, ..rows.opts(&app.liked, t, None, true) };
                         if track_row(ui, t, &o, acts).clicked() {
-                            acts.push(Action::Play(top.clone(), i));
+                            acts.push(Action::Play(top.iter().map(|t| (**t).clone()).collect(), i));
                         }
                     });
                 }
             });
-        } else {
-        for (i, t) in top.iter().enumerate().take(if uploaded { top.len() } else { 5 }) {
-            // Its own scope, so a picked-up row dims alone.
-            ui.push_id(i, |ui| {
-                row_drag::grip(ui, drag, list, i, t);
-                let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
-                if track_row(ui, t, &o, acts).clicked() {
-                    acts.push(Action::Play(top.clone(), i));
-                }
+        } else if uploaded {
+            widgets::visible_rows(ui, top.len(), |ui, i| {
+                let t = top[i];
+                // Its own scope, so a picked-up row dims alone.
+                ui.push_id(i, |ui| {
+                    row_drag::grip(ui, drag, list, i, t);
+                    let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
+                    if track_row(ui, t, &o, acts).clicked() {
+                        acts.push(Action::Play(top.iter().map(|t| (**t).clone()).collect(), i));
+                    }
+                });
             });
-        }
+        } else {
+            for (i, t) in top.iter().enumerate().take(5) {
+                ui.push_id(i, |ui| {
+                    row_drag::grip(ui, drag, list, i, t);
+                    let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
+                    if track_row(ui, t, &o, acts).clicked() {
+                        acts.push(Action::Play(top.iter().map(|t| (**t).clone()).collect(), i));
+                    }
+                });
+            }
         }
         row_drag::carry(ui, drag, list);
     }
@@ -1587,17 +1609,16 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if !library.is_empty() {
         cards_shelf(ui, &app.liked, acts, &format!("a-lib-{id}"), crate::tr!("nav-from-library"), None, None, &library);
         // The shelf's songs as one queue: the cards only play one each.
-        let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
-        if !songs.is_empty() {
-            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
+        if library.iter().any(|c| matches!(&c.target, Target::Song(_))) {
+            let (play, shuffle) = ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), false).clicked() {
-                    acts.push(Action::Play(songs.clone(), 0));
-                }
-                if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                    acts.push(Action::Shuffle(songs));
-                }
-            }));
+                (pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), false).clicked(), pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked())
+            })).inner.inner;
+            if play || shuffle {
+                let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+                if play { acts.push(Action::Play(songs.clone(), 0)); }
+                if shuffle { acts.push(Action::Shuffle(songs)); }
+            }
         }
     }
     card_row(ui, &format!("a-pl-{id}"), crate::tr!("nav-featured-on"), &a.playlists, acts);
@@ -1664,9 +1685,10 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(h) = &app.history else { return };
-            ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, h));
+            let revision = app.find.revision(&app.page);
+            ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, h, revision));
             ui.add_space(8.0);
-            list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, revision }, &mut app.actions);
         }
         LibTab::Uploads => {
             ui.horizontal(|ui| {
@@ -1677,7 +1699,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     app.actions.push(Action::Shuffle(app.uploads.clone().unwrap_or_default()));
                 }
                 if let Some(up) = &app.uploads {
-                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, up);
+                    let revision = app.find.revision(&app.page);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, up, revision);
                 }
             });
             ui.add_space(6.0);
@@ -1688,17 +1711,19 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(up) = &app.uploads else { return };
+            let revision = app.find.revision(&app.page);
             if up.is_empty() {
                 ui.add_space(20.0);
                 ui.label(RichText::new(crate::tr!("nav-no-uploads")).color(theme::text_dim()));
             }
-            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, revision }, &mut app.actions);
         }
         LibTab::Downloads => {
             if super::offline_playlists::draw(app, ui, &rows) {
                 return;
             }
             let Some(songs) = &app.downloads else { return };
+            let revision = app.find.revision(&app.page);
             ui.horizontal(|ui| {
                 if !songs.is_empty() {
                     if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
@@ -1713,7 +1738,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 }
                 if !songs.is_empty() {
                     select_pill(ui, &mut app.selection, &app.page);
-                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs, revision);
                 }
             });
             // Side by side, as many to a line as fit at 280 wide or more.
@@ -1747,7 +1772,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.label(RichText::new(crate::tr!("nav-no-downloads")).color(theme::text_dim()));
                 return;
             }
-            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, revision }, &mut app.actions);
         }
         // Liked Music, and the songs saved to the library: kept like any playlist.
         LibTab::Songs | LibTab::Saved => {
@@ -1758,6 +1783,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             let more = app.receiving(id);
             let Some(o) = app.lists.get(id) else { return };
+            let revision = o.revision;
             app.find.hold(&app.page, !o.complete);
             let liked = &o.c.tracks;
             if liked.is_empty() && o.complete {
@@ -1773,11 +1799,11 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                         app.actions.push(Action::Shuffle(liked.clone()));
                     }
                     select_pill(ui, &mut app.selection, &app.page);
-                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, liked, revision);
                 });
                 ui.add_space(10.0);
             }
-            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
+            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, revision }, &mut app.actions);
             if more {
                 widgets::skeleton_rows(ui, now, 3);
             }
@@ -1806,7 +1832,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             });
             ui.add_space(14.0);
             let pinned = (tab == LibTab::Playlists).then_some(app.pinned.as_slice());
-            let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards(page, cards));
+            let order = super::collections::pinned_first(pinned.unwrap_or_default(), cards, app.find.cards_with_rev(page, cards, app.find.revision(page)).iter().copied());
             grid(ui, cards, &order, pinned, &mut app.actions);
         }
     }

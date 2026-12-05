@@ -39,15 +39,90 @@ impl Taken {
 
 /// Rows `rows` (sorted) of `c`, about to be taken out.
 pub fn taken(c: &Collection, rows: &[usize]) -> Vec<Taken> {
-    rows.iter()
-        .map(|&r| Taken {
+    let mut below: Option<&String> = None;
+    let mut next_row = 0;
+    let mut out = Vec::with_capacity(rows.len());
+    for (index, set_id) in c.set_ids.iter().enumerate() {
+        while rows.get(next_row) == Some(&index) {
+            let r = rows[next_row];
+            out.push(Taken {
+                at: r,
+                track: c.tracks[r].clone(),
+                set_id: c.set_ids.get(r).cloned().flatten(),
+                // Taken too or not: those are put back first.
+                below: below.cloned(),
+            });
+            next_row += 1;
+        }
+        if let Some(set_id) = set_id {
+            below = Some(set_id);
+        }
+    }
+    while let Some(&r) = rows.get(next_row) {
+        out.push(Taken {
             at: r,
             track: c.tracks[r].clone(),
             set_id: c.set_ids.get(r).cloned().flatten(),
-            // Taken too or not: those are put back first.
-            below: c.set_ids[..r.min(c.set_ids.len())].iter().rev().find_map(Clone::clone),
-        })
-        .collect()
+            below: below.cloned(),
+        });
+        next_row += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod perf_baselines {
+    use super::{Collection, Taken, taken};
+    use crate::model::Track;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn collection(n: usize) -> Collection {
+        Collection {
+            id: "PL1".into(),
+            is_album: false,
+            save_id: None,
+            mix: None,
+            title: String::new(),
+            subtitle: String::new(),
+            artists: Vec::new(),
+            description: None,
+            thumbs: Vec::new(),
+            tracks: (0..n).map(|i| Track { id: format!("track-{i}"), ..Default::default() }).collect(),
+            set_ids: (0..n).map(|i| Some(format!("set-{i}"))).collect(),
+            count: Some(n as u64),
+            owned: true,
+            sorts: Vec::new(),
+        }
+    }
+
+    fn old_taken(c: &Collection, rows: &[usize]) -> Vec<Taken> {
+        rows.iter().map(|&r| Taken {
+            at: r,
+            track: c.tracks[r].clone(),
+            set_id: c.set_ids[r].clone(),
+            below: c.set_ids[..r].iter().rev().find_map(Clone::clone),
+        }).collect()
+    }
+
+    #[test]
+    #[ignore = "manual release-mode performance baseline"]
+    fn taken_baseline() {
+        for (n, iterations) in [(1_000, 100), (5_000, 20)] {
+            let c = collection(n);
+            let rows: Vec<_> = (0..n).step_by(3).collect();
+
+            let start = Instant::now();
+            for _ in 0..iterations { black_box(old_taken(black_box(&c), black_box(&rows))); }
+            let old = start.elapsed();
+
+            let start = Instant::now();
+            for _ in 0..iterations { black_box(taken(black_box(&c), black_box(&rows))); }
+            let new = start.elapsed();
+
+            eprintln!("lists::taken n={n} rows={} iterations={iterations}: old O(R*N)={old:?} ({:?}/call), new O(N)={new:?} ({:?}/call), speedup={:.2}x", rows.len(), old / iterations, new / iterations, old.as_secs_f64() / new.as_secs_f64());
+        }
+    }
 }
 
 /// Likes taken away here, to put back with an Undo: their rows in Liked Music, and
@@ -60,6 +135,8 @@ pub struct Unliked {
 /// An album or playlist page kept for going back to.
 pub struct Opened {
     pub c: Collection,
+    /// Changes whenever its track rows may have changed.
+    pub revision: u64,
     /// The load it came from; only that load's next pages are added.
     pub load: u64,
     /// When that load came in; `None` once it's outdated (Settings › Song info changed).
@@ -142,6 +219,8 @@ pub struct Lists {
     moves: HashMap<String, Moves>,
     /// Numbers the moves. Never reset, so an answer to an old one can't pass for a new one's.
     move_ids: u64,
+    /// Track-list revisions, never reset while this Lists instance lives.
+    revision: u64,
     /// Likes and playlist additions and removals made here lately. YouTube Music goes on listing the
     /// old state for a while after it takes an edit, so lists that arrive are corrected with these.
     pub edits: RecentEdits,
@@ -153,7 +232,16 @@ impl Lists {
     }
 
     pub fn collection_mut(&mut self, id: &str) -> Option<&mut Collection> {
-        self.opened.iter_mut().find(|o| o.c.id == id).map(|o| &mut o.c)
+        let index = self.opened.iter().position(|o| o.c.id == id)?;
+        let revision = self.next_revision();
+        let o = &mut self.opened[index];
+        o.revision = revision;
+        Some(&mut o.c)
+    }
+
+    fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
     }
 
     /// A load of it is under way.
@@ -260,9 +348,10 @@ impl Lists {
         log::debug!("list {id}: load {load} in, {sent} songs sent, {} after local edits, more={more}", c.tracks.len());
         let at = Some(Instant::now());
         let complete = !more;
+        let revision = self.next_revision();
         match self.opened.iter_mut().find(|o| o.c.id == id) {
-            Some(o) => *o = Opened { c, load, at, complete },
-            None => self.opened.insert(0, Opened { c, load, at, complete }),
+            Some(o) => *o = Opened { c, revision, load, at, complete },
+            None => self.opened.insert(0, Opened { c, revision, load, at, complete }),
         }
         self.trim(keep);
         if more {
@@ -279,10 +368,12 @@ impl Lists {
         }
         self.edits.prune();
         let sent = tracks.len();
+        let keep_index = self.opened.iter().position(|o| o.c.id == id && o.load == load);
+        let revision = keep_index.map(|_| self.next_revision());
         let edits = &self.edits;
         let (mut tracks, mut set_ids): (Vec<Track>, Vec<Option<String>>) = tracks.into_iter().zip(set_ids).filter(|(t, set)| edits.keeps(id, t, set.as_deref())).unzip();
-        let kept = match self.opened.iter_mut().find(|o| o.c.id == id && o.load == load) {
-            Some(o) => {
+        let kept = match keep_index.map(|i| (i, self.opened.get_mut(i).unwrap())) {
+            Some((_, o)) => {
                 // Liked Music has each song once; one liked here meanwhile is at its top already.
                 if id == LIKED_MUSIC {
                     let have: HashSet<&str> = o.c.tracks.iter().map(|x| x.id.as_str()).collect();
@@ -290,6 +381,7 @@ impl Lists {
                 }
                 o.c.tracks.extend(tracks.iter().cloned());
                 o.c.set_ids.extend(set_ids.iter().cloned());
+                o.revision = revision.unwrap();
                 o.complete = !more;
                 if !more {
                     // They go to a queue filling from this load too.
@@ -413,18 +505,31 @@ impl Lists {
     /// don't list them yet.
     pub fn added(&mut self, playlist: &str, tracks: &[Track]) {
         self.edits.add(playlist, tracks);
-        if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist && o.complete) {
+        let index = self.opened.iter().position(|o| o.c.id == playlist && o.complete);
+        if let Some(index) = index {
+            let revision = self.next_revision();
+            let o = &mut self.opened[index];
+            let before = o.c.tracks.len();
             self.edits.complete(&mut o.c);
+            if o.c.tracks.len() != before {
+                o.revision = revision;
+            }
         }
     }
 
     /// Songs shown as added that YouTube Music didn't take: out of the kept copy too.
     pub fn add_failed(&mut self, playlist: &str, video_ids: &[String]) {
         let gone = self.edits.add_failed(playlist, video_ids);
-        if let Some(o) = self.opened.iter_mut().find(|o| o.c.id == playlist) {
+        let index = self.opened.iter().position(|o| o.c.id == playlist);
+        if let Some(index) = index {
+            let revision = self.next_revision();
+            let o = &mut self.opened[index];
             // Its rows that YouTube Music didn't list (no setVideoId).
             let rows: Vec<usize> = (0..o.c.tracks.len()).filter(|&i| !o.c.set_ids.get(i).is_some_and(Option::is_some) && gone.contains(&o.c.tracks[i].id)).collect();
             o.c.remove_rows(&rows);
+            if !rows.is_empty() {
+                o.revision = revision;
+            }
         }
     }
 
@@ -761,6 +866,16 @@ mod tests {
             owned: true,
             sorts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn taken_keeps_the_nearest_preceding_entry_across_removed_rows() {
+        let mut c = collection("PL1", &["a", "b", "c", "d", "e", "f"]);
+        c.set_ids = [Some("a".into()), None, None, Some("d".into()), None, Some("f".into())].into();
+        let below = |rows: &[usize]| taken(&c, rows).into_iter().map(|t| (t.at, t.set_id, t.below)).collect::<Vec<_>>();
+
+        assert_eq!(below(&[0, 2, 3, 4]), vec![(0, Some("a".into()), None), (2, None, Some("a".into())), (3, Some("d".into()), Some("a".into())), (4, None, Some("d".into()))]);
+        assert_eq!(below(&[0, 1, 2, 3, 4, 5]), vec![(0, Some("a".into()), None), (1, None, Some("a".into())), (2, None, Some("a".into())), (3, Some("d".into()), Some("a".into())), (4, None, Some("d".into())), (5, Some("f".into()), Some("d".into()))]);
     }
 
     fn start(lists: &mut Lists, id: &str) -> u64 {
