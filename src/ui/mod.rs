@@ -76,7 +76,7 @@ use dev::{dev_screenshot, dev_var};
 use dialogs::text_field;
 pub use queue::Repeat;
 
-#[derive(Clone, PartialEq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Home,
     Explore,
@@ -94,7 +94,7 @@ pub enum Page {
     Jam,
 }
 
-#[derive(Clone, Copy, PartialEq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LibTab {
     Playlists,
     /// Every song saved to the library (`LIBRARY_SONGS`), as the website's Songs.
