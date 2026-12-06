@@ -59,6 +59,7 @@ mod turnstile;
 mod ui;
 mod update;
 mod video;
+mod webhook_tracker;
 mod webmusic;
 mod ytdlp;
 mod ytm;

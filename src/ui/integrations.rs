@@ -9,6 +9,23 @@ use crate::backend;
 use super::{App, dev_var, notes, updatable};
 
 impl App {
+    /// Mirror playback snapshots into the optional tracker without doing network work here.
+    pub(super) fn sync_webhook_tracker(&mut self) {
+        let track = self.heard_song().map(|t| crate::webhook_tracker::Payload {
+            event: crate::webhook_tracker::Event::NowPlaying,
+            video_id: t.id.clone(),
+            title: t.title.clone(),
+            artists: t.artists.iter().map(|a| a.name.clone()).collect(),
+            album: t.album.as_ref().map(|a| a.name.clone()),
+            image_url: backend::art_url(t),
+            youtube_url: format!("https://music.youtube.com/watch?v={}", t.id),
+            progress_ms: self.audio.status.position().as_millis().min(u64::MAX as u128) as u64,
+            duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
+        });
+        let playing = self.playing() && !self.buffering;
+        self.webhook_tracker.observe(track, playing, self.audio.status.position(), std::time::Instant::now());
+    }
+
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
         if enabled {
