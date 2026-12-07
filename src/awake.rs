@@ -1,6 +1,6 @@
-//! Keeps the computer awake while something plays: no sleep while music plays, and no
-//! screen blanking or lock either while a music video is on show (#111), or for any
-//! song with Settings › Playback › Keep the screen on while music plays.
+//! Keeps Windows and Linux awake while something plays. macOS sleep prevention is disabled.
+//! On Windows and Linux, a music video also prevents screen blanking or locking (#111),
+//! as does Settings › Playback › Keep the screen on while music plays.
 //!
 //! A worker thread holds the request: on Linux it's a D-Bus call that can take a while,
 //! and on Windows the request belongs to the thread that made it.
@@ -36,7 +36,7 @@ const GRACE: Duration = Duration::from_secs(3);
 
 /// What playing reads as in the OS's list of what keeps it awake. Looked up when a hold
 /// is taken, which the window's frames ask for, so once the language is picked.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn reason() -> &'static str {
     crate::tr!("status-keeping-awake")
 }
@@ -115,63 +115,14 @@ mod os {
 
 #[cfg(target_os = "macos")]
 mod os {
-    use std::ffi::{CStr, c_char, c_void};
+    use super::Keep;
 
-    use super::{Keep, reason};
-
-    type CFStringRef = *const c_void;
-    const UTF8: u32 = 0x0800_0100;
-    const ASSERTION_ON: u32 = 255;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
-        fn CFRelease(cf: *const c_void);
-    }
-
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOPMAssertionCreateWithName(kind: CFStringRef, level: u32, name: CFStringRef, id: *mut u32) -> i32;
-        fn IOPMAssertionRelease(id: u32) -> i32;
-    }
-
-    /// The power assertion held, if any.
+    /// macOS sleep prevention is intentionally disabled.
     #[derive(Default)]
-    pub struct Hold(Option<u32>);
+    pub struct Hold;
 
     impl Hold {
-        pub fn set(&mut self, keep: Keep) {
-            let new = match keep {
-                Keep::Nothing => None,
-                Keep::System => assert(c"PreventUserIdleSystemSleep"),
-                Keep::Display => assert(c"PreventUserIdleDisplaySleep"),
-            };
-            if let Some(id) = std::mem::replace(&mut self.0, new) {
-                unsafe { IOPMAssertionRelease(id) };
-            }
-        }
-    }
-
-    impl Drop for Hold {
-        fn drop(&mut self) {
-            self.set(Keep::Nothing);
-        }
-    }
-
-    fn assert(kind: &CStr) -> Option<u32> {
-        let reason = std::ffi::CString::new(reason()).ok()?;
-        unsafe {
-            let kind = CFStringCreateWithCString(std::ptr::null(), kind.as_ptr(), UTF8);
-            let name = CFStringCreateWithCString(std::ptr::null(), reason.as_ptr(), UTF8);
-            let mut id = 0;
-            let ok = !kind.is_null() && !name.is_null() && IOPMAssertionCreateWithName(kind, ASSERTION_ON, name, &mut id) == 0;
-            for s in [kind, name].into_iter().filter(|s| !s.is_null()) {
-                CFRelease(s);
-            }
-            if !ok {
-                log::warn!("keep awake: IOPMAssertionCreateWithName failed");
-            }
-            ok.then_some(id)
+        pub fn set(&mut self, _keep: Keep) {
         }
     }
 }
