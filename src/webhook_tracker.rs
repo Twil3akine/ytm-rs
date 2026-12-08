@@ -1,8 +1,9 @@
 //! Optional playback updates for a self-hosted tracker.
 
 use std::{
+    collections::VecDeque,
     path::Path,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_ENDPOINT: &str = "https://twil3akine.org/api/ytm/ingest";
 const HEARTBEAT: Duration = Duration::from_secs(60);
 const SEEK_THRESHOLD: Duration = Duration::from_secs(5);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Config {
@@ -44,11 +46,30 @@ pub struct Payload {
 
 enum Command {
     Send(Payload),
-    Shutdown(mpsc::Sender<()>),
+    Shutdown(Sender<()>),
+}
+
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    stopped_timeout: Duration,
+    backoffs: [Duration; 2],
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+            stopped_timeout: Duration::from_secs(3),
+            backoffs: [Duration::from_millis(500), Duration::from_millis(1500)],
+        }
+    }
 }
 
 pub struct Tracker {
-    tx: Option<SyncSender<Command>>,
+    tx: Option<Sender<Command>>,
     worker: Option<JoinHandle<()>>,
     state: State,
 }
@@ -97,7 +118,7 @@ impl Tracker {
     pub fn new(data_dir: &Path) -> Self {
         let config = Config::load(data_dir);
         let (tx, worker) = if config.is_some() {
-            let (tx, rx) = mpsc::sync_channel(64);
+            let (tx, rx) = mpsc::channel();
             let worker_config = config.clone().expect("enabled config");
             (
                 Some(tx),
@@ -196,7 +217,7 @@ impl Tracker {
 
     fn send(&self, payload: Payload) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(Command::Send(payload));
+            let _ = tx.send(Command::Send(sanitize(payload)));
         }
     }
 
@@ -206,11 +227,13 @@ impl Tracker {
         }
         if let Some(tx) = self.tx.take() {
             let (done_tx, done_rx) = mpsc::channel();
-            let _ = tx.try_send(Command::Shutdown(done_tx));
-            if done_rx.recv_timeout(Duration::from_millis(1500)).is_ok()
-                && let Some(worker) = self.worker.take()
-            {
-                let _ = worker.join();
+            let _ = tx.send(Command::Shutdown(done_tx));
+            if done_rx.recv_timeout(SHUTDOWN_WAIT).is_ok() {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+            } else {
+                log::warn!("tracker shutdown timed out before delivery completed");
             }
         }
     }
@@ -233,7 +256,118 @@ fn scrobble_due(duration_ms: u64, pos: Duration) -> bool {
     duration >= Duration::from_secs(30) && pos >= (duration / 2).min(Duration::from_secs(240))
 }
 
+fn sanitize(mut payload: Payload) -> Payload {
+    payload.artists.retain(|artist| !artist.trim().is_empty());
+    payload
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryError {
+    Retryable,
+    Permanent,
+}
+
+async fn post(
+    client: &reqwest::Client,
+    config: &Config,
+    payload: &Payload,
+    policy: RetryPolicy,
+) -> Result<(), DeliveryError> {
+    let timeout = if payload.event == Event::Stopped {
+        policy.stopped_timeout
+    } else {
+        policy.request_timeout
+    };
+    let result = client
+        .post(&config.endpoint)
+        .timeout(timeout)
+        .bearer_auth(&config.token)
+        .json(payload)
+        .send()
+        .await;
+    match result {
+        Err(error) => {
+            log::warn!("tracker {:?} transport error: {error}", payload.event);
+            Err(DeliveryError::Retryable)
+        }
+        Ok(response) if response.status().is_success() => Ok(()),
+        Ok(response) => {
+            let status = response.status();
+            log::warn!("tracker {:?} HTTP response: {status}", payload.event);
+            if status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+            {
+                Err(DeliveryError::Retryable)
+            } else {
+                Err(DeliveryError::Permanent)
+            }
+        }
+    }
+}
+
+fn is_state_update(payload: &Payload) -> bool {
+    matches!(
+        payload.event,
+        Event::NowPlaying | Event::Paused | Event::Stopped
+    )
+}
+
+fn enqueue_payload(queue: &mut VecDeque<Command>, payload: Payload) {
+    let payload = sanitize(payload);
+    if is_state_update(&payload) {
+        queue.retain(|command| !matches!(command, Command::Send(old) if is_state_update(old)));
+    }
+    queue.push_back(Command::Send(payload));
+}
+
+fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) {
+    match command {
+        Command::Send(payload) => enqueue_payload(queue, payload),
+        shutdown @ Command::Shutdown(_) => queue.push_back(shutdown),
+    }
+}
+
+fn drain_commands(rx: &Receiver<Command>, queue: &mut VecDeque<Command>) {
+    while let Ok(command) = rx.try_recv() {
+        enqueue_command(queue, command);
+    }
+}
+
+fn deliver(
+    rx: &Receiver<Command>,
+    queue: &mut VecDeque<Command>,
+    runtime: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    config: &Config,
+    policy: RetryPolicy,
+    payload: Payload,
+) {
+    for attempt in 0..=policy.backoffs.len() {
+        match runtime.block_on(post(client, config, &payload, policy)) {
+            Ok(()) | Err(DeliveryError::Permanent) => return,
+            Err(DeliveryError::Retryable) if attempt == policy.backoffs.len() => return,
+            Err(DeliveryError::Retryable) => {}
+        }
+
+        match rx.recv_timeout(policy.backoffs[attempt]) {
+            Ok(command) => {
+                enqueue_payload(queue, payload);
+                enqueue_command(queue, command);
+                drain_commands(rx, queue);
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 fn send_loop(rx: Receiver<Command>, config: Config) {
+    send_loop_with_policy(rx, config, RetryPolicy::default());
+}
+
+fn send_loop_with_policy(rx: Receiver<Command>, config: Config, policy: RetryPolicy) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -244,31 +378,41 @@ fn send_loop(rx: Receiver<Command>, config: Config) {
             return;
         }
     };
-    let client = match runtime.block_on(async {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .connect_timeout(Duration::from_secs(2))
-            .build()
-    }) {
+    let client = match reqwest::Client::builder()
+        .timeout(policy.request_timeout)
+        .connect_timeout(policy.connect_timeout)
+        .build()
+    {
         Ok(client) => client,
         Err(e) => {
             log::warn!("tracker HTTP client: {e}");
             return;
         }
     };
-    while let Ok(command) = rx.recv() {
+    let mut queue = VecDeque::new();
+    loop {
+        let command = match queue.pop_front() {
+            Some(command) => command,
+            None => match rx.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
         match command {
             Command::Send(payload) => {
-                let result = runtime.block_on(async {
-                    client
-                        .post(&config.endpoint)
-                        .bearer_auth(&config.token)
-                        .json(&payload)
-                        .send()
-                        .await
-                });
-                if let Err(e) = result {
-                    log::debug!("tracker update failed: {e}");
+                let mut batch = VecDeque::new();
+                enqueue_payload(&mut batch, payload);
+                while let Some(command) = queue.pop_front() {
+                    enqueue_command(&mut batch, command);
+                }
+                drain_commands(&rx, &mut batch);
+                let next = batch.pop_front();
+                queue = batch;
+                if let Some(Command::Send(payload)) = next {
+                    deliver(&rx, &mut queue, &runtime, &client, &config, policy, payload);
+                } else if let Some(Command::Shutdown(done)) = next {
+                    let _ = done.send(());
+                    break;
                 }
             }
             Command::Shutdown(done) => {
@@ -302,7 +446,7 @@ mod tests {
     }
 
     fn test_tracker() -> (Tracker, Receiver<Command>) {
-        let (tx, rx) = mpsc::sync_channel(128);
+        let (tx, rx) = mpsc::channel();
         (
             Tracker {
                 tx: Some(tx),
@@ -377,8 +521,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tracker.json");
-        std::fs::write(&path, r#"{"endpoint":"http://localhost/ingest","token":"file-token"}"#)
-            .unwrap();
+        std::fs::write(
+            &path,
+            r#"{"endpoint":"http://localhost/ingest","token":"file-token"}"#,
+        )
+        .unwrap();
         let config = read_config_file(&path).unwrap();
         assert_eq!(config.endpoint, "http://localhost/ingest");
         assert_eq!(config.token, "file-token");
@@ -567,6 +714,253 @@ mod tests {
         assert_eq!(json["youtubeUrl"], "https://music.youtube.com/watch?v=abc");
         assert_eq!(json["event"], "now_playing");
         assert_eq!(json["progressMs"], 0);
+    }
+
+    fn fast_policy() -> RetryPolicy {
+        RetryPolicy {
+            connect_timeout: Duration::from_millis(300),
+            request_timeout: Duration::from_millis(500),
+            stopped_timeout: Duration::from_millis(500),
+            backoffs: [Duration::ZERO, Duration::ZERO],
+        }
+    }
+
+    fn local_config(listener: &TcpListener) -> Config {
+        Config {
+            endpoint: format!("http://{}/ingest", listener.local_addr().unwrap()),
+            token: "test-token".into(),
+        }
+    }
+
+    fn respond(stream: &mut std::net::TcpStream, status: u16) {
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            _ => "Service Unavailable",
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        let mut body_end = None;
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            if body_end.is_none()
+                && let Some(headers_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let body_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                body_end = Some(headers_end + 4 + body_len);
+            }
+            if body_end.is_some_and(|end| request.len() >= end) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn run_delivery_statuses(statuses: Vec<u16>) -> usize {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = local_config(&listener).endpoint;
+        let (count_tx, count_rx) = mpsc::channel();
+        let (first_tx, first_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut count = 0;
+            for status in statuses {
+                let (mut stream, _) = listener.accept().unwrap();
+                count += 1;
+                let _ = read_request(&mut stream);
+                respond(&mut stream, status);
+                if count == 1 {
+                    let _ = first_tx.send(());
+                }
+            }
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < until {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        count += 1;
+                        let _ = read_request(&mut stream);
+                        respond(&mut stream, 200);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            }
+            count_tx.send(count).unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Send(payload("test", 180_000))).unwrap();
+        let worker = thread::spawn(move || {
+            send_loop_with_policy(
+                rx,
+                Config {
+                    endpoint,
+                    token: "test-token".into(),
+                },
+                fast_policy(),
+            )
+        });
+        first_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        let count = count_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        server.join().unwrap();
+        count
+    }
+
+    #[test]
+    fn retryable_server_error_is_retried_until_success() {
+        for transient_status in [503, 500, 429] {
+            assert_eq!(run_delivery_statuses(vec![transient_status, 200]), 2);
+        }
+    }
+
+    #[test]
+    fn non_retryable_client_errors_are_not_retried() {
+        assert_eq!(run_delivery_statuses(vec![401]), 1);
+        assert_eq!(run_delivery_statuses(vec![400]), 1);
+    }
+
+    #[test]
+    fn queue_keeps_scrobbles_and_supersedes_stale_state_updates() {
+        let mut queue = VecDeque::new();
+        enqueue_payload(&mut queue, payload("old", 180_000));
+        enqueue_payload(
+            &mut queue,
+            with_event(
+                payload("scrobble", 180_000),
+                Event::Scrobble,
+                Duration::from_secs(90),
+            ),
+        );
+        enqueue_payload(
+            &mut queue,
+            with_event(
+                payload("latest", 180_000),
+                Event::Paused,
+                Duration::from_secs(42),
+            ),
+        );
+        let queued: Vec<_> = queue
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Send(payload) => Some((payload.event, payload.video_id)),
+                Command::Shutdown(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            [
+                (Event::Scrobble, "scrobble".into()),
+                (Event::Paused, "latest".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn shutdown_interrupts_retry_backoff_and_delivers_stopped() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = local_config(&listener).endpoint;
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for (index, status) in [503, 200, 200].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer test-token")
+                );
+                let event = if request.contains("\"event\":\"now_playing\"") {
+                    "now_playing"
+                } else if request.contains("\"event\":\"scrobble\"") {
+                    "scrobble"
+                } else if request.contains("\"event\":\"stopped\"") {
+                    "stopped"
+                } else {
+                    panic!("unexpected request body: {request}");
+                };
+                events_tx.send(event).unwrap();
+                if index == 0 {
+                    let _ = first_seen_tx.send(());
+                }
+                respond(&mut stream, status);
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Send(payload("old", 180_000))).unwrap();
+        let mut policy = fast_policy();
+        policy.backoffs = [Duration::from_secs(5), Duration::from_secs(5)];
+        let worker = thread::spawn(move || {
+            send_loop_with_policy(
+                rx,
+                Config {
+                    endpoint,
+                    token: "test-token".into(),
+                },
+                policy,
+            )
+        });
+        first_seen_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        tx.send(Command::Send(with_event(
+            payload("old", 180_000),
+            Event::Scrobble,
+            Duration::from_secs(90),
+        )))
+        .unwrap();
+        tx.send(Command::Send(with_event(
+            payload("latest", 180_000),
+            Event::Stopped,
+            Duration::from_secs(42),
+        )))
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        worker.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            events_rx.try_iter().collect::<Vec<_>>(),
+            ["now_playing", "scrobble", "stopped"]
+        );
+    }
+
+    #[test]
+    fn blank_artist_names_are_removed_before_posting() {
+        let mut p = payload("artist", 180_000);
+        p.artists = vec![" Artist ".into(), "  ".into(), "".into()];
+        assert_eq!(sanitize(p).artists, [" Artist "]);
     }
 
     #[test]
