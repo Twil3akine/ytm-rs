@@ -383,6 +383,14 @@ struct Meter<S> {
     smooth: f32,
     /// Set up the first time the visualizer is on for this song.
     spectrum: Option<spectrum::Spectrum>,
+    /// Control atomics are sampled once per 128 frames instead of on every channel sample.
+    controls_left: u16,
+    target_norm: f32,
+    spectrum_on: bool,
+    output_gain_target: f32,
+    target_pause: f32,
+    instant_pause: bool,
+    silenced: u32,
     tail: Option<SeekTail>,
     /// Which channel of its frame the next sample out is.
     phase: usize,
@@ -393,7 +401,13 @@ impl<S: rodio::Source> Meter<S> {
         // A decoder put in mid-fade (a seek's) carries on from there; while paused, from silence.
         let pause = 1.0 - f32::from_bits(status.faded.load(Ordering::Relaxed));
         let seen_silenced = status.silenced.load(Ordering::Relaxed);
-        let volume_gain = if status.output_gain_ready.load(Ordering::Relaxed) { f32::from_bits(status.output_gain.load(Ordering::Relaxed)) } else { 1.0 };
+        let seen_output_gain_ready = status.output_gain_ready.load(Ordering::Relaxed);
+        let output_gain_target = if seen_output_gain_ready { f32::from_bits(status.output_gain.load(Ordering::Relaxed)) } else { 1.0 };
+        let target_norm = 1.0;
+        let target_pause = if status.hushed.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        let instant_pause = status.instant_pause.load(Ordering::Relaxed);
+        let spectrum_on = status.spectrum_on.load(Ordering::Relaxed);
+        let volume_gain = if seen_output_gain_ready { output_gain_target } else { 1.0 };
         let volume_step = 1.0 / (inner.sample_rate().get().max(1) as f32 * 0.012);
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
@@ -401,6 +415,13 @@ impl<S: rodio::Source> Meter<S> {
             pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
             volume_gain,
             volume_step,
+            controls_left: 0,
+            target_norm,
+            spectrum_on,
+            output_gain_target,
+            target_pause,
+            instant_pause,
+            silenced: seen_silenced,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -413,6 +434,7 @@ impl<S: rodio::Source> Meter<S> {
 
     fn with_norm(mut self, norm: Arc<AtomicU32>) -> Self {
         self.cur_norm = f32::from_bits(norm.load(Ordering::Relaxed));
+        self.target_norm = self.cur_norm;
         self.norm = norm;
         self
     }
@@ -444,11 +466,34 @@ impl<S: rodio::Source> Meter<S> {
         }
         Some(s)
     }
+
+    fn refresh_controls(&mut self) {
+        self.target_norm = f32::from_bits(self.norm.load(Ordering::Relaxed));
+        self.spectrum_on = self.status.spectrum_on.load(Ordering::Relaxed);
+        self.output_gain_target = if self.status.output_gain_ready.load(Ordering::Relaxed) {
+            f32::from_bits(self.status.output_gain.load(Ordering::Relaxed))
+        } else {
+            1.0
+        };
+        self.controls_left = 128;
+    }
+
+    fn refresh_frame_controls(&mut self) {
+        self.target_pause = if self.status.hushed.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        self.instant_pause = self.status.instant_pause.load(Ordering::Relaxed);
+        self.silenced = self.status.silenced.load(Ordering::Relaxed);
+    }
 }
 
 impl<S: rodio::Source> Iterator for Meter<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
+        if self.phase == 0 {
+            self.refresh_frame_controls();
+        }
+        if self.phase == 0 && self.controls_left == 0 {
+            self.refresh_controls();
+        }
         if let Some(gate) = self.gate.take() {
             if gate.cancelled.load(Ordering::Acquire) || gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed) {
                 self.aborted = true;
@@ -458,7 +503,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             let _ = gate.tx.send(AudioCmd::GaplessStarted(gate.generation));
             // Resync pause and normalization gain with the outgoing song so sample #0 is seamless.
             self.pause = 1.0 - f32::from_bits(self.status.faded.load(Ordering::Relaxed));
-            self.seen_silenced = self.status.silenced.load(Ordering::Relaxed);
+            self.seen_silenced = self.silenced;
             let prev = self.status.active_norm.load(Ordering::Relaxed);
             if prev != 0 {
                 self.cur_norm = f32::from_bits(prev);
@@ -480,7 +525,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         {
             return None;
         }
-        let target_norm = f32::from_bits(self.norm.load(Ordering::Relaxed));
+        let target_norm = self.target_norm;
         if self.cur_norm != target_norm {
             let diff = target_norm - self.cur_norm;
             self.cur_norm = if diff.abs() < 1e-5 { target_norm } else { self.cur_norm + diff * self.norm_alpha };
@@ -501,14 +546,13 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                 Ramp::Out { at, .. } => *at += 1,
             }
         }
-        let silenced = self.status.silenced.load(Ordering::Relaxed);
-        if silenced != self.seen_silenced {
-            self.seen_silenced = silenced;
+        if self.silenced != self.seen_silenced {
+            self.seen_silenced = self.silenced;
             self.pause = 0.0;
         }
-        let target = if self.status.hushed.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        let target = self.target_pause;
         if self.pause != target {
-            let step = if self.status.instant_pause.load(Ordering::Relaxed) { self.instant_step } else { self.pause_step };
+            let step = if self.instant_pause { self.instant_step } else { self.pause_step };
             self.pause = if target > self.pause { (self.pause + step).min(1.0) } else { (self.pause - step).max(0.0) };
             // Not a song fading out: the playing one is what a new decoder follows.
             if self.seen_out == 0 {
@@ -517,7 +561,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         s *= self.pause;
         // A song fading out is no longer the one the visuals follow.
-        if self.seen_out == 0 && self.status.spectrum_on.load(Ordering::Relaxed) {
+        if self.seen_out == 0 && self.spectrum_on {
             let inner = &self.inner;
             self.spectrum.get_or_insert_with(|| spectrum::Spectrum::new(inner.sample_rate().get(), inner.channels().get())).push(s, &self.status.spectrum);
         }
@@ -535,12 +579,15 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             self.acc = 0.0;
             self.n = 0;
         }
-        let target_gain = if self.status.output_gain_ready.load(Ordering::Relaxed) { f32::from_bits(self.status.output_gain.load(Ordering::Relaxed)) } else { 1.0 };
+        let target_gain = self.output_gain_target;
         if self.volume_gain != target_gain {
             self.volume_gain = if target_gain > self.volume_gain { (self.volume_gain + self.volume_step).min(target_gain) } else { (self.volume_gain - self.volume_step).max(target_gain) };
         }
         s *= self.volume_gain;
         self.phase = (self.phase + 1) % self.inner.channels().get() as usize;
+        if self.phase == 0 {
+            self.controls_left = self.controls_left.saturating_sub(1);
+        }
         Some(s)
     }
 }

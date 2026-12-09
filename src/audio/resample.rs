@@ -3,8 +3,8 @@
 use std::f64::consts::PI;
 use std::time::Duration;
 
-const TAPS: isize = 128;
-const LEFT: isize = TAPS / 2 - 1;
+const TAPS: usize = 36;
+const LEFT: usize = TAPS / 2 - 1;
 const RING_FRAMES: usize = 256;
 const PHASES: usize = 256;
 
@@ -13,7 +13,7 @@ pub struct Resampler<S> {
     channels: usize,
     source_rate: u32,
     target_rate: u32,
-    coefficients: Vec<f64>,
+    coefficients: Vec<f32>,
     position: f64,
     ring: Vec<f32>,
     loaded: u64,
@@ -25,21 +25,24 @@ impl<S: rodio::Source> Resampler<S> {
     pub fn new(inner: S, target_rate: u32) -> Self {
         let source_rate = inner.sample_rate().get();
         let channels = inner.channels().get() as usize;
-        let cutoff = (target_rate as f64 / source_rate as f64).min(1.0);
+        // Leave a transition band for the compact filter when downsampling. Upsampling
+        // keeps the original full-band cutoff.
+        let cutoff = (target_rate as f64 / source_rate as f64).min(1.0)
+            * if target_rate < source_rate { 0.92 } else { 1.0 };
         let coefficients = if source_rate == target_rate { Vec::new() } else {
             (0..PHASES).flat_map(|phase| {
                 let frac = phase as f64 / PHASES as f64;
-                let mut weights = [0.0; TAPS as usize];
+                let mut weights = [0.0; TAPS];
                 let mut total = 0.0;
                 for (tap, weight) in weights.iter_mut().enumerate() {
-                    let x = tap as isize - LEFT;
+                    let x = tap as isize - LEFT as isize;
                     let x = x as f64 - frac;
                     let normalized = x / (TAPS as f64 / 2.0);
                     let window = 0.42 + 0.5 * (PI * normalized).cos() + 0.08 * (2.0 * PI * normalized).cos();
                     *weight = cutoff * Self::sinc(x * cutoff) * window;
                     total += *weight;
                 }
-                weights.into_iter().map(move |w| w / total)
+                weights.into_iter().map(move |w| (w / total) as f32)
             }).collect()
         };
         Self {
@@ -49,7 +52,8 @@ impl<S: rodio::Source> Resampler<S> {
             target_rate,
             coefficients,
             position: 0.0,
-            ring: vec![0.0; RING_FRAMES * channels],
+            // Mirror each channel's ring so every FIR window is a contiguous slice.
+            ring: vec![0.0; RING_FRAMES * 2 * channels],
             loaded: 0,
             eof: false,
             output_channel: 0,
@@ -64,23 +68,14 @@ impl<S: rodio::Source> Resampler<S> {
                     self.eof = true;
                     break;
                 };
-                self.ring[index * self.channels + channel] = sample;
+                let base = channel * RING_FRAMES * 2;
+                self.ring[base + index] = sample;
+                self.ring[base + index + RING_FRAMES] = sample;
             }
             if !self.eof {
                 self.loaded += 1;
             }
         }
-    }
-
-    fn sample(&mut self, frame: i64, channel: usize) -> f64 {
-        if frame < 0 {
-            return 0.0;
-        }
-        self.ensure(frame as u64);
-        if frame as u64 >= self.loaded {
-            return 0.0;
-        }
-        self.ring[frame as usize % RING_FRAMES * self.channels + channel] as f64
     }
 
     fn sinc(x: f64) -> f64 {
@@ -96,24 +91,26 @@ impl<S: rodio::Source> Iterator for Resampler<S> {
             return self.inner.next();
         }
         let center = self.position.floor() as i64;
-        self.ensure((center + (TAPS / 2) as i64) as u64);
+        self.ensure((center + (TAPS - LEFT - 1) as i64) as u64);
         if self.eof && center as u64 >= self.loaded {
             return None;
         }
         let channel = self.output_channel;
         let phase = ((self.position.fract() * PHASES as f64).round() as usize).min(PHASES - 1);
-        let mut sum = 0.0;
+        let first = (center - LEFT as i64).rem_euclid(RING_FRAMES as i64) as usize;
+        let samples = channel * RING_FRAMES * 2 + first;
+        let coefficients = phase * TAPS;
+        let mut sum = 0.0f32;
+        // Fixed-size contiguous slices let LLVM vectorize this dot product.
         for tap in 0..TAPS {
-            let offset = tap - LEFT;
-            let weight = self.coefficients[phase * TAPS as usize + tap as usize];
-            sum += self.sample(center + offset as i64, channel) * weight;
+            sum += self.ring[samples + tap] * self.coefficients[coefficients + tap];
         }
         self.output_channel += 1;
         if self.output_channel == self.channels {
             self.output_channel = 0;
             self.position += self.source_rate as f64 / self.target_rate as f64;
         }
-        Some(sum as f32)
+        Some(sum)
     }
 }
 

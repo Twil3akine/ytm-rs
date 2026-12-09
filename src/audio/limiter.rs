@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 
 /// Peaks are held here: -1 dBFS, leaving room for the device's own resampling.
 const CEILING: f32 = 0.891;
+/// Four-point cubic interpolation cannot reach the ceiling from a window this quiet.
+const TRUE_PEAK_BYPASS_THRESHOLD: f32 = 0.55;
 /// How far ahead it looks, in ms (and how far the output runs behind).
 pub const LOOKAHEAD_MS: u32 = 2;
 /// How quickly it lets go once the peaks have passed.
@@ -77,6 +79,16 @@ impl Limiter {
         for channel in 0..self.channels {
             let [p0, p1, p2] = self.history[channel];
             let p3 = self.frame_samples[channel];
+            // The absolute Catmull-Rom basis sum is at most 1.25 over [0, 1].
+            // With the 1.14 safety factor, a window below 0.55 stays below the ceiling.
+            if p0.abs() < TRUE_PEAK_BYPASS_THRESHOLD
+                && p1.abs() < TRUE_PEAK_BYPASS_THRESHOLD
+                && p2.abs() < TRUE_PEAK_BYPASS_THRESHOLD
+                && p3.abs() < TRUE_PEAK_BYPASS_THRESHOLD
+            {
+                self.history[channel] = [p1, p2, p3];
+                continue;
+            }
             for t in [0.25f32, 0.5, 0.75] {
                 let t2 = t * t;
                 let t3 = t2 * t;
