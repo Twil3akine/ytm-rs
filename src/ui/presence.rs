@@ -204,14 +204,7 @@ fn name_field(ui: &mut Ui, name: &mut String) {
     // Painted first, so the text box draws over it.
     let bg = ui.painter().add(egui::Shape::Noop);
     let inner = rect.shrink2(vec2(14.0, 4.0));
-    let edit = egui::TextEdit::singleline(name)
-        .id(name_id())
-        .hint_text(RichText::new(discord::APP_NAME).color(theme::text_faint()))
-        .font(theme::regular(14.0))
-        .frame(egui::Frame::NONE)
-        .char_limit(128)
-        .align(Align2::LEFT_CENTER)
-        .desired_width(inner.width());
+    let edit = widgets::centered_singleline(ui, inner, name, theme::regular(14.0), discord::APP_NAME).id(name_id()).char_limit(128);
     let resp = ui.put(inner, edit);
     let focus = theme::anim_bool(ui.ctx(), resp.id.with("focus"), resp.has_focus(), 0.15);
     ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));

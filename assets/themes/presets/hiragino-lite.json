@@ -1,0 +1,30 @@
+{
+  "id": "hiragino-lite",
+  "name": "ytm-rs Hiragino",
+  "creators": ["Twil3akine"],
+  "blurb": "The ytm-rs look with Hiragino Sans GB Interface, smaller lyrics, and plain white or black backgrounds.",
+  "source": "ytm-rs",
+  "accent": "cover",
+  "background": { "mode": "solid", "solid": "#000000", "solid_light": "#ffffff", "np_motion": false },
+  "lyrics": {
+    "font": ".Hiragino Sans GB Interface, Hiragino Sans GB",
+    "rem": 14,
+    "dim_alpha": 0.48,
+    "opacity_transition": { "secs": 0.195 },
+    "blur_transition": { "secs": 0.35 }
+  },
+  "cover": { "radius": 12 },
+  "now_playing": { "follow_appearance": true, "title_align": "left", "title_px": 28, "artist_px": 17 },
+  "chrome": { "bar_height": 86, "bar_radius": 18, "bar_margin": [14, 14] },
+  "app": {
+    "font": ".Hiragino Sans GB Interface, Hiragino Sans GB",
+    "page_bg": "same",
+    "sidebar": "solid",
+    "bar_alpha": 0.55,
+    "card_radius": 8,
+    "thumb_radius": 5,
+    "panel_radius": 14,
+    "search_radius": 21,
+    "text_dim": "#b2acba"
+  }
+}

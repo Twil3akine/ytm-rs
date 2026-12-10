@@ -313,15 +313,8 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
                 ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
                 let inner = rect.shrink2(vec2(14.0, 4.0));
-                let edit = ui.put(
-                    inner,
-                    egui::TextEdit::singleline(&mut app.xfer.link)
-                        .hint_text(RichText::new("https://open.spotify.com/playlist/…").color(theme::text_faint()))
-                        .font(theme::regular(14.0))
-                        .frame(egui::Frame::NONE)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .desired_width(inner.width()),
-                );
+                let edit = widgets::centered_singleline(ui, inner, &mut app.xfer.link, theme::regular(14.0), "https://open.spotify.com/playlist/…");
+                let edit = ui.put(inner, edit);
                 if edit.changed() {
                     app.xfer.picked = None;
                 }
@@ -548,15 +541,8 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
     let inner = rect.shrink2(vec2(14.0, 4.0));
-    ui.put(
-        inner,
-        egui::TextEdit::singleline(&mut app.xfer.name)
-            .hint_text(RichText::new(crate::tr!("transfer-name-hint")).color(theme::text_faint()))
-            .font(theme::regular(14.0))
-            .frame(egui::Frame::NONE)
-            .align(egui::Align2::LEFT_CENTER)
-            .desired_width(inner.width()),
-    );
+    let edit = widgets::centered_singleline(ui, inner, &mut app.xfer.name, theme::regular(14.0), crate::tr!("transfer-name-hint"));
+    ui.put(inner, edit);
     ui.add_space(10.0);
     dim(ui, crate::tr!("dialog-private-desc"));
 }
@@ -834,7 +820,7 @@ fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32,
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, theme::glass(0.04));
     }
-    ui.painter().text(pos2(num, rect.center().y), Align2::LEFT_CENTER, fmt_n(i + 1), theme::regular(12.5), theme::text_faint());
+    widgets::text_center_y(ui, pos2(num, rect.center().y), &fmt_n(i + 1), theme::regular(12.5), theme::text_faint(), spx - num);
     let img = Rect::from_min_size(pos2(spx, rect.center().y - 19.0), vec2(38.0, 38.0));
     paint_cover(ui, img, &spotify_thumbs(&sp.art), theme::thumb_radius(), 1.0);
     let tw = half - 50.0;
@@ -871,11 +857,11 @@ fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32,
         }
         None => {
             let t = if *result == Search::Pending { "" } else { crate::tr!("transfer-no-result") };
-            ui.painter().text(pos2(ytx, rect.center().y), Align2::LEFT_CENTER, t, theme::regular(13.0), theme::text_faint());
+            widgets::text_center_y(ui, pos2(ytx, rect.center().y), t, theme::regular(13.0), theme::text_faint(), yw);
         }
     }
     ui.painter().circle_filled(pos2(status + 4.0, rect.center().y), 4.0, dot);
-    ui.painter().text(pos2(status + 16.0, rect.center().y), Align2::LEFT_CENTER, label, theme::semibold(13.0), fg);
+    widgets::text_center_y(ui, pos2(status + 16.0, rect.center().y), label, theme::semibold(13.0), fg, rect.right() - status - 16.0);
 }
 
 // -------------------------------------------------------------------- 3. review

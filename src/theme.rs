@@ -20,7 +20,7 @@ const TEXT_FAINT_LIGHT: Color32 = Color32::from_rgb(124, 118, 132);
 pub const RED: Color32 = Color32::from_rgb(255, 48, 72);
 
 /// Light or dark, as the app picked it for what's being drawn (see `set_mode`): the
-/// colours below follow it. Now playing always draws dark, over the album art.
+/// colours below follow it. Most themes draw Now playing dark, over the album art.
 static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn light() -> bool {

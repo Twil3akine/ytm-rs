@@ -229,6 +229,46 @@ pub fn is_elided(g: &egui::Galley, text: &str) -> bool {
     (last.starts_with('…') && !orig_last.starts_with('…')) || (last.ends_with('…') && !orig_last.ends_with('…'))
 }
 
+/// Where to paint a label so its visible glyphs share the icon's vertical center.
+pub(super) fn centered_galley_y(text: &egui::Galley, center_y: f32) -> f32 {
+    let ink = text.mesh_bounds;
+    center_y - if ink.is_positive() { ink.center().y } else { text.size().y / 2.0 }
+}
+
+/// A heading in a row of controls, centered by its visible text within the space egui gives it.
+pub(super) fn centered_label(ui: &mut Ui, label: egui::Label) {
+    let (mut pos, galley, response) = label.layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+    if ui.is_rect_visible(response.rect) {
+        pos.y = centered_galley_y(&galley, pos.y + galley.size().y / 2.0);
+        let color = ui.visuals().text_color();
+        let underline = if response.has_focus() || response.highlighted() { egui::Stroke::new(1.0, color) } else { egui::Stroke::NONE };
+        ui.painter().add(egui::epaint::TextShape::new(pos, galley, color).with_underline(underline));
+    }
+}
+
+pub(super) fn text_center_y(ui: &Ui, left_center: Pos2, text: &str, font: egui::FontId, color: Color32, width: f32) {
+    let g = galley(ui, text, font, color, width);
+    let pos = pos2(left_center.x, centered_galley_y(&g, left_center.y));
+    galley_tipped(ui, pos, g, color, text);
+}
+
+pub(super) fn centered_singleline<'a>(ui: &Ui, rect: Rect, value: &'a mut String, font: egui::FontId, hint: &str) -> egui::TextEdit<'a> {
+    // Use a stable sample so the caret doesn't jump when a different glyph is typed.
+    // Pad inside the native edit so its hint, caret, selection and IME move together.
+    let sample = if hint.trim().is_empty() { "0A" } else { hint };
+    let g = ui.painter().layout_no_wrap(sample.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let spare = (rect.height() - g.size().y - ui.spacing().extra_text_line_spacing).floor().max(0.0);
+    let offset = (2.0 * centered_galley_y(&g, g.size().y / 2.0)).clamp(-spare, spare) as i8;
+    let frame = egui::Frame::NONE.inner_margin(egui::Margin { top: offset.max(0), bottom: offset.saturating_neg().max(0), ..egui::Margin::ZERO });
+    let edit = egui::TextEdit::singleline(value)
+        .font(font.clone())
+        .frame(frame)
+        .align(Align2::LEFT_CENTER)
+        .desired_width(rect.width());
+    if hint.is_empty() { edit } else { edit.hint_text(ui_text(hint, font, theme::text_faint())) }
+}
+
 /// Show `text` in a hover tooltip when `g` was truncated to fit `rect`.
 /// Uses `Sense::hover()` so parent rows, cards, and buttons keep their click and hover
 /// states, and works on disabled widgets too (such as disabled settings rows).
@@ -278,15 +318,25 @@ pub fn text_at(ui: &Ui, pos: Pos2, text: &str, font: egui::FontId, color: Color3
 /// [`title_at`], returning whether the title was elided without registering a hover widget
 /// (for callers that place a clickable widget over the returned rect).
 pub fn title_at_elided(ui: &Ui, pos: Pos2, title: &str, explicit: bool, font: egui::FontId, color: Color32, width: f32) -> (Rect, bool) {
-    if !explicit {
-        return text_at_elided(ui, pos, title, font, color, width);
-    }
+    aligned_title(ui, (pos, egui::Align::TOP), title, explicit, font, color, width)
+}
+
+fn aligned_title(ui: &Ui, (anchor, align): (Pos2, egui::Align), title: &str, explicit: bool, font: egui::FontId, color: Color32, width: f32) -> (Rect, bool) {
     let ppp = ui.ctx().pixels_per_point();
-    let side = (font.size * 0.8 * ppp).round().max(9.0); // in physical pixels
+    let side = if explicit { (font.size * 0.8 * ppp).round().max(9.0) } else { 0.0 }; // in physical pixels
     let gap = (side * 0.4).round() / ppp;
-    let (r, elided) = text_at_elided(ui, pos, title, font, color, width - side / ppp - gap);
+    let g = galley(ui, title, font, color, width - side / ppp - gap);
+    let centered = align == egui::Align::Center;
+    let pos = if centered { pos2(anchor.x, centered_galley_y(&g, anchor.y)) } else { anchor };
+    let r = Rect::from_min_size(pos, g.size());
+    let elided = is_elided(&g, title);
+    ui.painter().galley(pos, g, color);
+    if !explicit {
+        return (r, elided);
+    }
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let b = Rect::from_min_size(pos2(snap(r.right() + gap), snap(r.center().y - side / ppp / 2.0)), Vec2::splat(side / ppp));
+    let center_y = if centered { anchor.y } else { r.center().y };
+    let b = Rect::from_min_size(pos2(snap(r.right() + gap), snap(center_y - side / ppp / 2.0)), Vec2::splat(side / ppp));
     // Drawn from a mask made once per size: one texel a screen pixel, so it stays sharp.
     // Only the current scale's masks are kept; a new scale drops the old ones.
     type Masks = (f32, std::collections::HashMap<usize, egui::TextureHandle>);
@@ -558,6 +608,9 @@ pub fn contrast(bg: Color32) -> Color32 {
     if l > 150.0 { Color32::from_gray(20) } else { Color32::WHITE }
 }
 
+/// Height to reserve in rows that combine a pill button and other widgets.
+pub(super) const PILL_HEIGHT: f32 = 38.0;
+
 /// Rounded pill button. `primary` = white with dark text (YouTube Music's Play button).
 pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Response {
     pill_button(ui, label, glyph, primary, true, None).0
@@ -578,7 +631,7 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
     let text = galley(ui, label, theme::semibold(14.0), Color32::PLACEHOLDER, f32::INFINITY);
     let icon_w = if glyph.is_some() { 24.0 } else { 0.0 };
     let width = if labelled { pill_width(ui, label, glyph) } else { 38.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, PILL_HEIGHT), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let gesture = unlike.map(|target| super::ratings::like_gesture(ui, &resp, target, true, None));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
@@ -617,7 +670,7 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
         x += icon_w;
     }
     if labelled {
-        ui.painter().galley(pos2(x, r.center().y - text.size().y / 2.0), text, fg);
+        ui.painter().galley(pos2(x, centered_galley_y(&text, r.center().y)), text, fg);
     }
     let activated = gesture.map_or_else(|| resp.clicked(), |gesture| gesture.activate);
     (resp, activated)
@@ -625,7 +678,7 @@ fn pill_button(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, lab
 
 /// A round button the height of a [`pill`], for a menu of what doesn't need a button of its own.
 pub fn more_pill(ui: &mut Ui, name: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(PILL_HEIGHT), Sense::click());
     let resp = named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
@@ -690,12 +743,12 @@ pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Re
     }
     let off_fg = if chips.text_color.is_empty() || theme::light() { theme::text() } else { crate::preset::paint(&chips.text_color, accent) };
     let fg = theme::lerp_color(off_fg, on_fg, s);
-    ui.painter().galley(rect.center() - text.size() / 2.0, text, fg);
+    let pos = pos2(rect.center().x - text.size().x / 2.0, centered_galley_y(&text, rect.center().y));
+    ui.painter().galley(pos, text, fg);
     resp
 }
 
-/// A selectable chip in the app's own look, whatever the theme. Now playing's tabs, always
-/// drawn dark.
+/// A selectable chip in the app's own look, whatever the theme.
 pub fn default_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let look = crate::preset::get(crate::preset::DEFAULT_ID);
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER);
@@ -704,11 +757,14 @@ pub fn default_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
     let radius = (look.chrome.radius * 0.55).clamp(4.0, 17.0);
-    let off_fill = Color32::from_white_alpha(((0.09 + 0.06 * h) * 255.0) as u8);
-    ui.painter().rect_filled(rect, radius, theme::lerp_color(off_fill, theme::TEXT, s));
+    let alpha = ((0.09 + 0.06 * h) * 255.0) as u8;
+    let off_fill = if theme::light() { Color32::from_black_alpha(alpha) } else { Color32::from_white_alpha(alpha) };
+    let (ink, on_ink) = if theme::light() { (theme::text(), theme::on_text()) } else { (theme::TEXT, Color32::from_gray(15)) };
+    ui.painter().rect_filled(rect, radius, theme::lerp_color(off_fill, ink, s));
     focus_ring(ui, &resp, rect, radius);
-    let fg = theme::lerp_color(theme::TEXT, Color32::from_gray(15), s);
-    ui.painter().galley(rect.center() - text.size() / 2.0, text, fg);
+    let fg = theme::lerp_color(ink, on_ink, s);
+    let pos = pos2(rect.center().x - text.size().x / 2.0, centered_galley_y(&text, rect.center().y));
+    ui.painter().galley(pos, text, fg);
     resp
 }
 
@@ -1223,9 +1279,13 @@ fn menu_row(ui: &mut Ui, glyph: Option<char>, label: &str, arrow: bool, unlike: 
     } else if let Some(glyph) = glyph {
         icon_at(ui, pos2(icon_x, rect.center().y), glyph, 16.0, color);
     } else if arrow {
-        ui.painter().text(pos2(icon_x, rect.center().y), Align2::CENTER_CENTER, "↗", theme::semibold(17.0), color);
+        let arrow = ui.painter().layout_no_wrap("↗".to_owned(), theme::semibold(17.0), color);
+        let at = pos2(icon_x - arrow.size().x / 2.0, centered_galley_y(&arrow, rect.center().y));
+        ui.painter().galley(at, arrow, color);
     }
-    ui.painter().text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
+    let ink = theme::text();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::regular(14.0), ink);
+    ui.painter().galley(pos2(text_x, centered_galley_y(&text, rect.center().y)), text, ink);
     let activate = gesture.map_or_else(|| response.clicked(), |gesture| gesture.activate);
     if activate { ui.close(); }
     activate
@@ -1679,7 +1739,10 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         } else if h > 0.5 {
             play_triangle(ui, slot.center(), 6.0, theme::text());
         } else {
-            ui.painter().text(slot.center(), Align2::CENTER_CENTER, n.to_string(), theme::regular(14.0), theme::with_alpha(theme::text_dim(), opacity));
+            let color = theme::with_alpha(theme::text_dim(), opacity);
+            let text = ui.painter().layout_no_wrap(n.to_string(), theme::regular(14.0), color);
+            let at = pos2(slot.center().x - text.size().x / 2.0, centered_galley_y(&text, slot.center().y));
+            ui.painter().galley(at, text, color);
         }
         x += 36.0;
     } else {
@@ -1743,7 +1806,6 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         (_, Some(by)) => Some(by.clone()),
         (sub, _) => sub,
     };
-    let title_y = if sub.is_some() { cy - 18.0 } else { cy - 9.0 };
     // A downloaded song is marked at the start of its second line (of its only one, with none).
     let marked = crate::downloads::is_listed(t);
     let mark_w = if marked { DOWNLOAD_MARK_W } else { 0.0 };
@@ -1751,18 +1813,22 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if marked {
         download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, opacity);
     }
-    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
+    let title_pos = if sub.is_some() { (pos2(title_x, cy - 18.0), egui::Align::TOP) } else { (pos2(title_x, cy), egui::Align::Center) };
+    let (title_rect, title_elided) = aligned_title(ui, title_pos, &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
+    if title_elided && title_col.a() >= 16 {
+        tip_full_text(ui, title_rect, &t.title);
+    }
     if let Some(sub) = &sub {
         linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), dim, title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
-        ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
+        text_center_y(ui, pos2(px, cy), p, theme::regular(13.5), dim, text_right - px);
     }
     if let (Some(ax), Some(album)) = (album_x, &t.album) {
         let w = plays_x.unwrap_or(text_right) - ax - 10.0;
         let album_color = theme::with_alpha(theme::text_dim(), opacity);
         let g = galley(ui, &album.name, theme::regular(13.5), album_color, w);
-        let ar = Rect::from_min_size(pos2(ax, cy - 9.0), g.size());
+        let ar = Rect::from_min_size(pos2(ax, centered_galley_y(&g, cy)), g.size());
         ui.painter().galley(ar.min, g.clone(), album_color);
         // Album name opens the album, like the artist names.
         if let Some(id) = &album.id {
@@ -1857,10 +1923,14 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
 
 /// A time ending at `right`, in even-width digits when the theme has them.
 pub fn digits_at(ui: &Ui, right: Pos2, s: &str, font: egui::FontId, color: Color32) -> Rect {
-    if !crate::preset::active().app.tabular_digits {
-        return ui.painter().text(right, Align2::RIGHT_CENTER, s, font, color);
-    }
-    time_at(ui, right, Align2::RIGHT_CENTER, s, font, color)
+    let g = if crate::preset::active().app.tabular_digits {
+        time_galley(ui, s, font, color)
+    } else {
+        ui.painter().layout_no_wrap(s.to_owned(), font, color)
+    };
+    let rect = Rect::from_min_size(pos2(right.x - g.size().x, centered_galley_y(&g, right.y)), g.size());
+    ui.painter().galley(rect.min, g, color);
+    rect
 }
 
 /// `s` with every digit centred in a cell as wide as the widest digit, so a running time
@@ -1981,8 +2051,13 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, text));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let first = galley.rows.first().map_or(galley.size().y, |r| r.rect().height());
-    let top = rect.top() + ((rect.height() - galley.size().y) / 2.0).max(0.0);
-    checkbox(ui, resp.id, pos2(rect.left() + 10.0, top + first / 2.0), value, resp.hovered(), resp.is_pointer_button_down_on());
+    let (top, center_y) = if galley.rows.len() == 1 {
+        (centered_galley_y(&galley, rect.center().y), rect.center().y)
+    } else {
+        let top = rect.top() + ((rect.height() - galley.size().y) / 2.0).max(0.0);
+        (top, top + first / 2.0)
+    };
+    checkbox(ui, resp.id, pos2(rect.left() + 10.0, center_y), value, resp.hovered(), resp.is_pointer_button_down_on());
     let h = theme::anim_bool(ui.ctx(), resp.id.with("label"), resp.hovered(), 0.12);
     ui.painter().galley(pos2(rect.left() + 20.0 + gap, top), galley, theme::lerp_color(theme::text_dim(), theme::text(), h));
     resp
@@ -1995,20 +2070,24 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
 pub fn shelf_header(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>) -> (bool, bool) {
     let mut res = (false, false);
     let look = &crate::preset::active().app;
+    let height = if strap_thumb.is_some() { 40.0 } else if arrows.is_some() { 34.0 } else { ui.spacing().interact_size.y };
     ui.add_space(26.0);
-    ui.horizontal(|ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         if let Some(url) = strap_thumb {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 20.0, theme::glass(0.1));
             paint_remote(ui, url, r, 20.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             ui.add_space(4.0);
         }
-        ui.vertical(|ui| {
-            if let Some(s) = strap {
+        let heading = egui::RichText::new(title).font(theme::weighted(look.heading_weight, look.heading_px)).extra_letter_spacing(look.heading_tracking_em * look.heading_px).color(theme::text());
+        if let Some(s) = strap {
+            ui.vertical(|ui| {
                 ui.label(egui::RichText::new(s.to_uppercase()).font(theme::semibold(12.0)).color(theme::with_alpha(theme::text_dim(), look.strap_alpha)));
-            }
-            ui.label(egui::RichText::new(title).font(theme::weighted(look.heading_weight, look.heading_px)).extra_letter_spacing(look.heading_tracking_em * look.heading_px).color(theme::text()));
-        });
+                ui.label(heading);
+            });
+        } else {
+            centered_label(ui, egui::Label::new(heading).wrap());
+        }
         if let Some((left, right)) = arrows {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !left && !right {

@@ -218,10 +218,11 @@ pub(crate) struct GlyphAtlas {
 
 impl GlyphAtlas {
     pub fn new(options: TextOptions) -> Self {
-        let texture_width = options.max_texture_side.at_most(16 * 1024);
-        let initial_height = 32; // Keep initial font atlas small, so it is fast to upload to GPU. This will expand as needed anyways.
+        let max_side = options.max_texture_side.at_most(16 * 1024);
+        // Most views use a fraction of the GPU limit. Start compact and grow on demand.
+        let size = [max_side.min(2048), 32];
         Self {
-            atlas: TextureAtlas::new([texture_width, initial_height], options),
+            atlas: TextureAtlas::new_growable(size, max_side, options),
             outline_glyphs: Default::default(),
             raster_glyphs: Default::default(),
         }
@@ -378,7 +379,7 @@ impl GlyphAtlas {
     ///
     /// Returns `None` for empty and oversized bitmaps.
     ///
-    /// Never fails for lack of space: the [`TextureAtlas`] grows in height as needed,
+    /// Never fails for lack of space: the [`TextureAtlas`] grows as needed,
     /// and once it hits its maximum it logs a warning and starts overwriting old glyphs
     /// (see [`TextureAtlas::allocate`]). We avoid getting there because `Fonts::begin_pass`
     /// calls [`Self::clear`] as soon as [`Self::fill_ratio`] passes 80%.

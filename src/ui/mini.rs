@@ -494,6 +494,8 @@ pub struct Mini {
     pub cover_blur: f32,
     /// How visible the card's cover background is, in percent.
     pub cover_opacity: f32,
+    /// Formatted song labels reused by the strip, pill and card until playback changes.
+    display_text: Option<(String, u64, std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// The blurred cover texture currently made for the card's background.
     cover_tex: Option<(String, egui::TextureHandle)>,
     /// The collapsed pill's lyric view: Lucid's look, at the pill's small size.
@@ -584,6 +586,7 @@ impl Mini {
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
             cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
             cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
+            display_text: None,
             cover_tex: None,
             pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
@@ -1154,6 +1157,20 @@ impl Mini {
     }
 }
 
+fn display_text(app: &mut App, track: Option<&crate::model::Track>) -> (std::sync::Arc<str>, std::sync::Arc<str>) {
+    match track {
+        Some(track) if app.mini.display_text.as_ref().is_none_or(|(id, generation, _, _)| id != &track.id || *generation != app.generation) => {
+            app.mini.display_text = Some((track.id.clone(), app.generation, track.title.clone().into(), track.artist_line().into()));
+        }
+        None if app.mini.display_text.as_ref().is_none_or(|(id, generation, _, _)| !id.is_empty() || *generation != app.generation) => {
+            app.mini.display_text = Some((String::new(), app.generation, crate::tr!("player-nothing-playing").to_owned().into(), std::sync::Arc::from("")));
+        }
+        _ => {}
+    }
+    let (_, _, title, artists) = app.mini.display_text.as_ref().expect("display text was just populated");
+    (std::sync::Arc::clone(title), std::sync::Arc::clone(artists))
+}
+
 /// The strip: cover, title and artists, rating and playback controls, a seek
 /// line along the bottom, and pin / full window / close at the top right.
 pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
@@ -1182,10 +1199,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let x0 = art.right() + 12.0;
     let x1 = r.right() - 10.0;
     let text_w = (x1 - x0).max(20.0);
-    let (title, artists) = match &track {
-        Some(t) => (t.title.clone(), t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")),
-        None => (crate::tr!("player-nothing-playing").to_owned(), String::new()),
-    };
+    let (title, artists) = display_text(app, track.as_ref());
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), &title, explicit, theme::semibold(14.5), theme::text(), text_w);
     if let Some(t) = &track {
@@ -1312,7 +1326,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
     if vresp.clicked() {
-        toggle_mute(app, ui);
+        toggle_mute(app, ui.ctx());
     }
 
     seek_line(app, ui, r, track.as_ref());
@@ -1526,10 +1540,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let x0 = c.x + 30.0;
     let text_w = (rect.right() - 14.0 - (126.0 + shift + extra) * reveal - x0).max(10.0);
     let cy = rect.center().y;
-    let (title, artists) = match &track {
-        Some(t) => (t.title.clone(), t.artist_line()),
-        None => (crate::tr!("player-nothing-playing").to_owned(), String::new()),
-    };
+    let (title, artists) = display_text(app, track.as_ref());
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     // The pill's lyric line: Lucid's look whatever theme the app uses, opening when the
     // lyrics are on and the pointer is away while the title and artists slide up out of it.
@@ -1877,6 +1888,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let ctx = ui.ctx().clone();
     let (l, rt, top) = (cr.left() + 18.0, cr.right() - 18.0, cr.top());
     let track = app.current().cloned();
+    let (title, artists) = display_text(app, track.as_ref());
     let enabled = track.is_some();
     let button = |ui: &mut Ui, c: Pos2, glyph: char, size: f32, name: &str, active: bool| -> bool {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, Vec2::splat(size + 16.0))));
@@ -2063,9 +2075,9 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let text_w = (rt - if show_dislike { 68.0 } else { 34.0 } - x0).max(20.0);
     match &track {
         Some(t) => {
-            let tr = widgets::title_at(ui, pos2(x0, art.top() + 6.0), &t.title, t.explicit, theme::semibold(15.0), theme::text(), text_w);
+            let tr = widgets::title_at(ui, pos2(x0, art.top() + 6.0), &title, t.explicit, theme::semibold(15.0), theme::text(), text_w);
             named(ui.interact(tr, ui.scope_id().with("card-title"), Sense::hover()), &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
-            text_at(ui, pos2(x0, art.top() + 27.0), &t.artist_line(), theme::regular(12.5), theme::text_dim(), text_w);
+            text_at(ui, pos2(x0, art.top() + 27.0), &artists, theme::regular(12.5), theme::text_dim(), text_w);
             if let Some(album) = &t.album {
                 text_at(ui, pos2(x0, art.top() + 45.0), &album.name, theme::regular(12.0), theme::text_faint(), text_w);
             }
@@ -2149,7 +2161,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
     if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { crate::tr!("ui-unmute") } else { crate::tr!("ui-mute") }, false) {
-        toggle_mute(app, ui);
+        toggle_mute(app, ui.ctx());
     }
     super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
 }
@@ -2231,8 +2243,10 @@ fn pick_playlist(app: &mut App, ui: &mut Ui, t: &crate::model::Track, mut query:
     ui.add_space(4.0);
     let changed = super::dialogs::search_field(ui, &mut query, 30.0);
     ui.add_space(4.0);
-    let cards = app.playlists_to_add_to(&query);
-    if cards.is_empty() {
+    let previous = app.playlist_picker_cache.take();
+    let cache = app.playlist_picker_rows(&query, previous);
+    if cache.indices.is_empty() {
+        app.playlist_picker_cache = Some(cache);
         ui.add_space(6.0);
         if !query.trim().is_empty() {
             ui.label(egui::RichText::new(crate::tr!("nav-no-results")).font(theme::regular(13.0)).color(theme::text_dim()));
@@ -2246,18 +2260,22 @@ fn pick_playlist(app: &mut App, ui: &mut Ui, t: &crate::model::Track, mut query:
     if changed {
         list = list.vertical_scroll_offset(0.0);
     }
-    let mut added = false;
+    let cards = app.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
+    let mut picked = None;
     list.show(ui, |ui| {
-        for card in &cards {
+        for &index in &cache.indices {
+            let card = &cards[index];
             let crate::model::Target::Playlist(id) = &card.target else { continue };
             // Keyed by playlist, so a row the list shifts under a press isn't clicked in its place.
             if ui.push_id(id, |ui| pick_row(ui, Some(&card.thumbs), None, &card.title)).inner {
-                app.add_to_playlist(id.clone(), std::slice::from_ref(t), crate::ytm::Duplicates::Ask);
-                added = true;
+                picked = Some(id.clone());
+                break;
             }
         }
     });
-    if added {
+    app.playlist_picker_cache = Some(cache);
+    if let Some(id) = picked {
+        app.add_to_playlist(id, std::slice::from_ref(t), crate::ytm::Duplicates::Ask);
         ui.close();
         return None;
     }
@@ -2279,7 +2297,7 @@ fn pick_row(ui: &mut Ui, thumbs: Option<&[crate::model::Thumb]>, glyph: Option<c
         _ => {}
     }
     let x = rect.left() + 40.0;
-    text_at(ui, pos2(x, rect.center().y - 9.0), label, theme::regular(14.0), theme::text(), rect.right() - x - 8.0);
+    widgets::text_center_y(ui, pos2(x, rect.center().y), label, theme::regular(14.0), theme::text(), rect.right() - x - 8.0);
     resp.clicked()
 }
 
@@ -2295,14 +2313,14 @@ fn card_right_click(app: &App, ui: &Ui, card: Rect) {
 }
 
 /// Mute, keeping the volume to go back to, or go back to it.
-pub(super) fn toggle_mute(app: &mut App, ui: &Ui) {
+pub(super) fn toggle_mute(app: &mut App, ctx: &egui::Context) {
     let vol = app.audio.volume();
     let stash = super::shell::unmute_id();
     if vol > 0.0 {
-        ui.data_mut(|d| d.insert_temp(stash, vol));
+        ctx.data_mut(|d| d.insert_temp(stash, vol));
         app.audio.set_volume(0.0);
     } else {
-        app.audio.set_volume(ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
+        app.audio.set_volume(ctx.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
     }
 }
 

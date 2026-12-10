@@ -5,11 +5,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, RichText, Sense, Ui, pos2, vec2};
+use egui::{RichText, Sense, Ui, pos2, vec2};
 
 use super::pages::{divider, page_title, section_label, setting_row, settings_card, toggle};
 use super::queue::Entry;
-use super::widgets::{icon_at, pill};
+use super::widgets::{centered_singleline, icon_at, pill, text_center_y};
 use super::{Action, App, Page};
 use crate::audio::AudioCmd;
 use crate::jam::{Cmd, Event, Jam, Member, QueueEntry, RoomState, Tick};
@@ -844,16 +844,8 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
             ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
             let inner = rect.shrink2(vec2(12.0, 4.0));
-            ui.put(
-                inner,
-                egui::TextEdit::singleline(&mut app.jam.name)
-                    .hint_text(RichText::new(hint).color(theme::text_faint()))
-                    .font(theme::regular(14.0))
-                    .char_limit(32)
-                    .frame(egui::Frame::NONE)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(inner.width()),
-            );
+            let edit = centered_singleline(ui, inner, &mut app.jam.name, theme::regular(14.0), &hint);
+            ui.put(inner, edit.char_limit(32));
         });
         divider(ui);
         setting_row(ui, crate::tr!("jam-host-session"), Some(crate::tr!("jam-host-desc")), |ui| {
@@ -875,15 +867,8 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
             ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
             let inner = rect.shrink2(vec2(14.0, 4.0));
-            let edit = ui.put(
-                inner,
-                egui::TextEdit::singleline(&mut app.jam.code_input)
-                    .hint_text(RichText::new("ABC234").color(theme::text_faint()))
-                    .font(theme::semibold(16.0))
-                    .frame(egui::Frame::NONE)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(inner.width()),
-            );
+            let edit = centered_singleline(ui, inner, &mut app.jam.code_input, theme::semibold(16.0), "ABC234");
+            let edit = ui.put(inner, edit);
             if edit.changed() {
                 app.jam.error = None;
             }
@@ -984,9 +969,12 @@ fn room(app: &mut App, ui: &mut Ui) {
             let is_host = m.id == app.jam.host;
             icon_at(ui, pos2(rect.left() + 12.0, rect.center().y), if is_host { icon::CROWN } else { icon::HEADPHONES }, 17.0, if is_host { app.accent } else { theme::text_dim() });
             let you = if m.id == app.jam.you { " (you)" } else { "" };
-            ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, format!("{}{you}", m.name), theme::semibold(14.5), theme::text());
+            let host_width = if is_host { 68.0 } else { 8.0 };
+            text_center_y(ui, pos2(rect.left() + 34.0, rect.center().y), &format!("{}{you}", m.name), theme::semibold(14.5), theme::text(), rect.width() - 42.0 - host_width);
             if is_host {
-                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, crate::tr!("jam-host"), theme::regular(12.5), theme::text_dim());
+                let host = crate::tr!("jam-host");
+                let host_width = 56.0;
+            text_center_y(ui, pos2(rect.right() - 4.0 - host_width, rect.center().y), host, theme::regular(12.5), theme::text_dim(), host_width);
             }
         }
         ui.add_space(6.0);
