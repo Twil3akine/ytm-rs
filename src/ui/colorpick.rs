@@ -2,7 +2,7 @@
 //! blending options an accent doesn't need): a round swatch that opens a saturation and
 //! brightness square, a hue bar and a hex field.
 
-use egui::{Align2, Color32, ColorImage, Id, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
+use egui::{Color32, ColorImage, Id, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 
 use super::widgets;
 use crate::theme;
@@ -50,15 +50,8 @@ fn picker(ui: &mut Ui, id: Id, c: &mut Color32) {
     let edit_id = id.with("hex");
     let mut text = if ui.memory(|m| m.has_focus(edit_id)) { ui.data(|d| d.get_temp::<String>(edit_id)).unwrap_or_default() } else { egui::ecolor::HexColor::Hex6(*c).to_string() };
     let inner = field.shrink2(vec2(12.0, 4.0));
-    let edit = ui.put(
-        inner,
-        egui::TextEdit::singleline(&mut text)
-            .id(edit_id)
-            .font(theme::regular(14.0))
-            .frame(egui::Frame::NONE)
-            .align(Align2::LEFT_CENTER)
-            .desired_width(inner.width()),
-    );
+    let edit = super::widgets::centered_singleline(ui, inner, &mut text, theme::regular(14.0), "").id(edit_id);
+    let edit = ui.put(inner, edit);
     if edit.changed()
         && let Some(typed) = crate::preset::hex(&format!("#{}", text.trim().trim_start_matches('#')))
     {

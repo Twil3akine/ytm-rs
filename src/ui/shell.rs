@@ -581,7 +581,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let icon_y = if under.is_some() { rect.center().y - 9.0 } else { rect.center().y };
         icon_at(ui, pos2(if under.is_some() { rect.center().x } else { x0 + icon_x + slid }, icon_y), glyph, 19.0, icon_fg);
         if let Some(g) = under {
-            ui.painter().galley(pos2(rect.center().x, rect.center().y + 14.0) - g.size() / 2.0, g, icon_fg);
+            let at = pos2(rect.center().x - g.size().x / 2.0, widgets::centered_galley_y(&g, rect.center().y + 14.0));
+            ui.painter().galley(at, g, icon_fg);
         }
         if a > 0.0 {
             let fg = theme::lerp_color(theme::text_dim(), theme::text(), (h + s).min(1.0));
@@ -590,7 +591,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 crate::preset::NavStyle::Inverse => theme::lerp_color(fg, theme::on_text(), s),
                 _ => fg,
             };
-            let at = pos2(x0 + 48.0 + slid, rect.center().y - text.size().y / 2.0);
+            let at = pos2(x0 + 48.0 + slid, widgets::centered_galley_y(&text, rect.center().y));
             ui.painter().galley(at, text, theme::with_alpha(fg, a * lerp(idle..=1.0, (h + s).min(1.0))));
         }
         if resp.clicked() {
@@ -1045,7 +1046,9 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         ui.painter().rect_filled(pill, tb.capsule[1].min(127.0), fill);
         ui.painter().rect_stroke(pill, tb.capsule[1].min(127.0), egui::Stroke::new(1.0, theme::glass(0.08)), egui::StrokeKind::Inside);
     }
-    ui.horizontal(|ui| {
+    // Give the row its full height before placing the 36-point navigation buttons.
+    let row_size = vec2(ui.available_width(), search_h.max(36.0));
+    ui.allocate_ui_with_layout(row_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         // Clear of macOS's traffic lights, should the row start under them.
         let gap = super::titlebar::left_gap(ui.ctx(), ui.max_rect(), 0.0);
@@ -1167,15 +1170,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             app.search_text.clear();
         }
         let hint = if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") };
-        let edit = ui.put(
-            inner,
-            egui::TextEdit::singleline(&mut app.search_text)
-                .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
-                .font(theme::regular(15.0))
-                .frame(egui::Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .desired_width(inner.width()),
-        ).accessible_name(hint);
+        let edit = widgets::centered_singleline(ui, inner, &mut app.search_text, theme::regular(15.0), hint);
+        let edit = ui.put(inner, edit).accessible_name(hint);
         app.search_rect = Some(rect);
         if std::mem::take(&mut app.search_refocus) {
             edit.request_focus();
@@ -1470,7 +1466,9 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
             ui.painter().rect_filled(r, item_radius, theme::glass(0.08));
             icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, theme::text_dim());
             let (x, width) = (r.left() + 42.0, r.width() - 52.0);
-            text_at(ui, pos2(x, r.center().y - if line.is_some() { 19.0 } else { 9.0 }), label, theme::semibold(15.0), theme::text(), width);
+            let label_g = widgets::galley(ui, label, theme::semibold(15.0), theme::text(), width);
+            let label_y = if line.is_some() { r.center().y - 19.0 } else { widgets::centered_galley_y(&label_g, r.center().y) };
+            widgets::galley_tipped(ui, pos2(x, label_y), label_g, theme::text(), label);
             if let Some(line) = line {
                 text_at(ui, pos2(x, r.center().y + 3.0), line, theme::regular(13.0), theme::text_dim(), width);
             }
@@ -2139,7 +2137,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
                 hgradient(&clip, Rect::from_min_size(byline_area.min, vec2(f, byline_area.height())), edge, Color32::TRANSPARENT);
                 hgradient(&clip, Rect::from_min_max(pos2(byline_area.right() - f, byline_area.top()), byline_area.max), Color32::TRANSPARENT, edge);
             }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
             let resp = named(ui.interact(byline_area, ui.scope_id().with("byline"), Sense::click()), &t.artist_line()).on_hover_cursor(egui::CursorIcon::PointingHand);
             menu_on.push(resp.clone());
             if resp.clicked()
@@ -2478,13 +2476,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
     if mresp.clicked() {
-        super::mini::toggle_mute(app, ui);
+        super::mini::toggle_mute(app, ui.ctx());
     }
     if let Some(g) = time_g.filter(|_| show_time) {
         let gap = if compact_vol { 4.0 } else { 10.0 };
         let right = vi.left() - gap;
-        let at = pos2(right - g.size().x, cy - g.size().y / 2.0);
-        let hit = Rect::from_x_y_ranges(right - time_w..=right, at.y..=at.y + g.size().y);
+        let at = pos2(right - g.size().x, widgets::centered_galley_y(&g, cy));
+        let hit = Rect::from_x_y_ranges(right - time_w..=right, cy - g.size().y / 2.0..=cy + g.size().y / 2.0);
         widgets::time_toggle(ui, hit, at, g, time_c, &mut app.time_left);
     }
 }
@@ -2761,21 +2759,34 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
     let hold = app.toast_hold();
     let undo = app.undo.is_some();
     // With animations off it's there from its first frame, not a frame later.
-    let shown = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
-    let t = shown * (1.0 - ((age - hold) / theme::secs(0.4) as f32).clamp(0.0, 1.0));
+    let fade_in = if theme::anim_off() { 1.0 } else { theme::ease_out(age / theme::secs(0.25) as f32) };
+    let t = fade_in * (1.0 - ((age - hold) / theme::secs(0.4) as f32).clamp(0.0, 1.0));
     let screen = ctx.content_rect();
+    let mini = app.mini.layout(ctx) == super::mini::Layout::Mini;
+    let video_mini = mini && super::mini::video_active();
+    let (pivot, pos, width, margin, shadow) = if mini {
+        // The strip has cover art on the left, and both mini modes have window buttons
+        // on the right. Use the remaining space above the transport controls.
+        let left = if video_mini { 8.0 } else { screen.height() - 4.0 };
+        (Align2::LEFT_TOP, screen.left_top() + vec2(left, 6.0), (screen.width() - left - 112.0).max(0.0),
+         egui::Margin::symmetric(8, 5), egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: theme::shade(0.35) })
+    } else {
+        let bottom = if screen.height() < 200.0 { screen.center().y + 22.0 } else { screen.bottom() - 104.0 };
+        (Align2::CENTER_BOTTOM, pos2(screen.center().x, bottom + 14.0 * (1.0 - t)), 520.0,
+         egui::Margin::symmetric(18, 12), egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
+    };
     let mut clicked = false;
-    egui::Area::new(egui::Id::unique("toast"))
+    let id = egui::Id::unique("toast");
+    egui::Area::new(id)
         .order(egui::Order::Tooltip)
-        .pivot(Align2::CENTER_BOTTOM)
-        // Above the player bar; in the mini player, over the strip's middle.
-        .fixed_pos(Pos2::new(screen.center().x, if screen.height() < 200.0 { screen.center().y + 22.0 } else { screen.bottom() - 104.0 } + 14.0 * (1.0 - t)))
+        .pivot(pivot)
+        .fixed_pos(pos)
         .show(ctx, |ui| {
             ui.set_opacity(t);
             let glass = app.look().app.glass.toast.filter(|_| crate::shader::glass_ready());
             // One radius for the frost and the frame, so the frost doesn't show past a capped corner.
             let radius = tl.radius.clamp(0.0, 40.0);
-            if let (Some(g), Some(last)) = (glass, ctx.memory(|m| m.area_rect(egui::Id::unique("toast")))) {
+            if let (Some(g), Some(last)) = (glass, ctx.memory(|m| m.area_rect(id))) {
                 crate::shader::frost(ui.painter(), last, crate::shader::Frost { look: g, radius, opacity: t, fade: 0.0 });
             }
             egui::Frame::new()
@@ -2788,18 +2799,52 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
                 })
                 .stroke(egui::Stroke::new(tl.border[1], theme::glass(tl.border[0])))
                 .corner_radius(radius as u8)
-                .inner_margin(egui::Margin::symmetric(18, 12))
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
+                .inner_margin(margin)
+                .shadow(shadow)
                 .show(ui, |ui| {
-                    ui.set_max_width(520.0);
                     let color = crate::preset::hex(&tl.text_color).filter(|_| !theme::light()).unwrap_or_else(theme::text);
+                    let font = theme::regular(if mini { 13.0 } else { 14.0 });
+                    ui.set_max_width(if mini { (width - margin.sum().x - 2.0 * tl.border[1]).max(0.0) } else { width });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(msg.as_str()).font(theme::regular(14.0)).color(color));
-                        if undo {
-                            ui.add_space(10.0);
-                            let text = ui.painter().layout_no_wrap(crate::tr!("ui-undo").to_owned(), theme::semibold(14.0), color);
+                        let undo_label = crate::tr!("ui-undo");
+                        let undo_font = theme::semibold(14.0);
+                        let message = egui::RichText::new(msg.as_str()).font(font.clone()).color(color);
+                        let gap = if mini { 4.0 } else { 10.0 };
+                        let undo_text = undo.then(|| {
+                            let room = if mini { ui.available_width() - 20.0 - gap - ui.spacing().item_spacing.x } else { f32::INFINITY };
+                            widgets::galley(ui, undo_label, undo_font, color, room)
+                        });
+                        if mini {
+                            let reserved = undo_text.as_ref().map_or(0.0, |text| text.size().x + gap + ui.spacing().item_spacing.x);
+                            let room = (ui.available_width() - reserved).max(10.0);
+                            let controls_top = if video_mini { screen.center().y - 28.0 } else { screen.bottom() - 51.0 };
+                            let height = (controls_top - pos.y - margin.sum().y - 2.0 * tl.border[1] - 5.0).max(0.0);
+                            let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+                            let height = ((height / line_height).floor().clamp(1.0, 2.0) * line_height).min(height);
+                            // A long message scrolls inside its own space, including under the pointer.
+                            let mut text_area = egui::ScrollArea::vertical().max_width(room).max_height(height).min_scrolled_height(height);
+                            let new_message = ui.data_mut(|d| {
+                                let last = d.get_temp_mut_or_default::<String>(id.with("message"));
+                                if *last == msg {
+                                    age == 0.0
+                                } else {
+                                    last.clone_from(&msg);
+                                    true
+                                }
+                            });
+                            if new_message {
+                                text_area = text_area.vertical_scroll_offset(0.0);
+                            }
+                            text_area.show(ui, |ui| ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.add(egui::Label::new(message).wrap());
+                            }));
+                        } else {
+                            ui.label(message);
+                        }
+                        if let Some(text) = undo_text {
+                            ui.add_space(gap);
                             let (r, resp) = ui.allocate_exact_size(text.size(), Sense::click());
-                            let resp = named(resp, crate::tr!("ui-undo")).on_hover_text(crate::tr!("ui-undo-shortcut")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let resp = named(resp, undo_label).on_hover_text(crate::tr!("ui-undo-shortcut")).on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.hovered() {
                                 ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, color));
                             }

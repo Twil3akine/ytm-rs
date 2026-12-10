@@ -87,7 +87,8 @@ impl App {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
                 MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
-                MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
+                MediaControlEvent::Pause => self.audio.send(AudioCmd::MediaPause),
+                MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
                 MediaControlEvent::Previous => self.prev(),
@@ -259,7 +260,9 @@ impl App {
                         self.play_list(r.tracks.clone(), 0);
                     }
                 }
+                let query = r.query.clone();
                 self.search = Some(r);
+                self.find.bump_revision(&Page::Search(query));
                 self.loading = false;
             }
             // Kept while its search is the page shown.
@@ -269,6 +272,7 @@ impl App {
                 }
                 self.scoped.retain(|s| s.scope != r.scope);
                 self.scoped.push(r);
+                self.find.bump_revision(&Page::Search(self.scoped.last().unwrap().query.clone()));
             }
             Resp::SearchIn(_) => {}
             Resp::SearchMore { query, scope, section, token, tracks, continuation } => {
@@ -321,13 +325,17 @@ impl App {
                     a.subscribed = self.subscriptions.shown(channel, a.subscribed, a.asked);
                 }
                 self.artist = Some(a);
+                if let Some(a) = &self.artist {
+                    self.find.bump_revision(&Page::Artist(a.id.clone()));
+                }
             }
             Resp::ArtistReleases { id, asked, shelf, page } => {
                 let Some(artist) = self.artist.as_mut().filter(|a| a.id == id && a.asked == asked) else { return };
                 if let Some(shelf) = artist.releases.get_mut(shelf) {
-                    let link = crate::model::Link { name: artist.name.clone(), id: Some(id) };
+                    let link = crate::model::Link { name: artist.name.clone(), id: Some(id.clone()) };
                     shelf.finish(page, &link);
                 }
+                self.find.bump_revision(&Page::Artist(id));
             }
             Resp::Library(mut l) => {
                 // A half that didn't load keeps what was shown (or last launch's sidebar),
@@ -349,6 +357,9 @@ impl App {
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
                 self.library = Some(l);
+                self.find.bump_revision(&Page::Library(LibTab::Playlists));
+                self.find.bump_revision(&Page::Library(LibTab::Albums));
+                self.find.bump_revision(&Page::Library(LibTab::Artists));
                 for id in edited {
                     self.sync_card_count(&id);
                 }
@@ -356,14 +367,17 @@ impl App {
             }
             Resp::History(h) => {
                 self.history = Some(h);
+                self.find.bump_revision(&Page::Library(LibTab::History));
                 self.loading = false;
             }
             Resp::UploadDeleted(t) => {
                 self.uploads = Some(t);
+                self.find.bump_revision(&Page::Library(LibTab::Uploads));
                 self.toast(crate::tr!("status-upload-deleted"));
             }
             Resp::Uploads(t) => {
                 self.uploads = Some(t);
+                self.find.bump_revision(&Page::Library(LibTab::Uploads));
                 if self.page == Page::Library(LibTab::Uploads) {
                     self.loading = false;
                 }
@@ -833,6 +847,9 @@ impl App {
         // YouTube Music can repeat a row across pages; the list shows each song once.
         let mut seen: HashSet<String> = listed.iter().map(|t| t.id.clone()).collect();
         listed.extend(tracks.into_iter().filter(|t| seen.insert(t.id.clone())));
+        if section == SearchSection::Songs {
+            self.find.bump_revision(&Page::Search(query));
+        }
     }
 
     /// The home feed, replacing the one shown.
@@ -884,6 +901,7 @@ impl App {
         // Counted first: a song saved meanwhile is taken on again next time, not missed.
         self.downloads_seen = crate::downloads::saves();
         self.downloads = Some(crate::downloads::all());
+        self.find.bump_revision(&Page::Library(LibTab::Downloads));
     }
 
     /// Library › Downloads takes on the songs saved since it was read, at the top, from
@@ -907,6 +925,7 @@ impl App {
             self.selection.anchor = self.selection.anchor.and_then(id).and_then(at);
         }
         self.downloads = Some(new);
+        self.find.bump_revision(&Page::Library(LibTab::Downloads));
     }
 
     /// Downloads of albums, playlists and selections moved on. One toast as each starts

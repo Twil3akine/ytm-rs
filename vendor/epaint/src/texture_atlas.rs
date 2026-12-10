@@ -60,6 +60,8 @@ pub struct PreparedDisc {
 pub struct TextureAtlas {
     image: ColorImage,
 
+    max_side: usize,
+
     /// What part of the image that is dirty
     dirty: Rectu,
 
@@ -80,9 +82,14 @@ pub struct TextureAtlas {
 
 impl TextureAtlas {
     pub fn new(size: [usize; 2], options: TextOptions) -> Self {
+        Self::new_growable(size, size[0].max(size[1]), options)
+    }
+
+    pub(crate) fn new_growable(size: [usize; 2], max_side: usize, options: TextOptions) -> Self {
         assert!(size[0] >= 1024, "Tiny texture atlas");
         let mut atlas = Self {
             image: ColorImage::filled(size, Color32::TRANSPARENT),
+            max_side,
             dirty: Rectu::EVERYTHING,
             cursor: (0, 0),
             row_height: 0,
@@ -172,17 +179,12 @@ impl TextureAtlas {
             .collect()
     }
 
-    fn max_height(&self) -> usize {
-        // the initial width is set to the max size
-        self.image.height().max(self.image.width())
-    }
-
     /// When this get high, it might be time to clear and start over!
     pub fn fill_ratio(&self) -> f32 {
         if self.overflowed {
             1.0
         } else {
-            (self.cursor.1 + self.row_height) as f32 / self.max_height() as f32
+            (self.cursor.1 + self.row_height) as f32 / self.max_side as f32
         }
     }
 
@@ -229,6 +231,25 @@ impl TextureAtlas {
             w,
             self.image.width()
         );
+        let max_side = self.max_side;
+        let next_row = self.cursor.1 + self.row_height + PADDING;
+        let width = self.image.width();
+        if self.cursor.0 + w > width && next_row + h > width && width < max_side {
+            // Widen before the atlas becomes too tall. Glyphs keep their pixel coordinates,
+            // and tessellation uses the new dimensions to normalize UVs.
+            let width = (width * 2).min(max_side);
+            let mut image = ColorImage::filled([width, self.image.height()], Color32::TRANSPARENT);
+            for (src, dst) in self
+                .image
+                .pixels
+                .chunks_exact(self.image.width())
+                .zip(image.pixels.chunks_exact_mut(width))
+            {
+                dst[..src.len()].copy_from_slice(src);
+            }
+            self.image = image;
+            self.dirty = Rectu::EVERYTHING;
+        }
         if self.cursor.0 + w > self.image.width() {
             // New row:
             self.cursor.0 = 0;
@@ -240,14 +261,18 @@ impl TextureAtlas {
 
         let required_height = self.cursor.1 + self.row_height;
 
-        if required_height > self.max_height() {
+        if required_height > max_side {
             // This is a bad place to be - we need to start reusing space :/
 
             log::warn!("epaint texture atlas overflowed!");
 
             self.cursor = (0, self.image.height() / 3); // Restart a bit down - the top of the atlas has too many important things in it
             self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
-        } else if resize_to_min_height(&mut self.image, required_height) {
+        } else if required_height > self.image.height() {
+            self.image.size[1] = required_height.next_power_of_two().min(max_side);
+            self.image
+                .pixels
+                .resize(self.image.width() * self.image.height(), Color32::TRANSPARENT);
             self.dirty = Rectu::EVERYTHING;
         }
 
@@ -263,17 +288,30 @@ impl TextureAtlas {
     }
 }
 
-fn resize_to_min_height(image: &mut ColorImage, required_height: usize) -> bool {
-    while required_height >= image.height() {
-        image.size[1] *= 2; // double the height
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widening_keeps_existing_pixels_and_uploads_the_whole_atlas() {
+        let mut atlas = TextureAtlas::new_growable([1024, 32], 2048, TextOptions::default());
+        let ((x, y), image) = atlas.allocate((1024, 600));
+        image[(x + 701, y + 422)] = Color32::RED;
+        assert_eq!(atlas.size()[0], 1024);
+        atlas.take_delta().unwrap();
+
+        atlas.allocate((1024, 600));
+
+        assert_eq!(atlas.size()[0], 2048);
+        assert_eq!(atlas.image()[(x + 701, y + 422)], Color32::RED);
+        assert_eq!(atlas.image()[(0, 0)], Color32::WHITE);
+        assert_eq!(atlas.take_delta().unwrap().pos, None);
     }
 
-    if image.width() * image.height() > image.pixels.len() {
-        image
-            .pixels
-            .resize(image.width() * image.height(), Color32::TRANSPARENT);
-        true
-    } else {
-        false
+    #[test]
+    fn growth_respects_a_non_power_of_two_texture_limit() {
+        let mut atlas = TextureAtlas::new_growable([1024, 32], 1200, TextOptions::default());
+        atlas.allocate((1024, 1150));
+        assert_eq!(atlas.size(), [1200, 1200]);
     }
 }

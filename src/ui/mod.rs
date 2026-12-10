@@ -76,7 +76,7 @@ use dev::{dev_screenshot, dev_var};
 use dialogs::text_field;
 pub use queue::Repeat;
 
-#[derive(Clone, PartialEq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Home,
     Explore,
@@ -94,7 +94,7 @@ pub enum Page {
     Jam,
 }
 
-#[derive(Clone, Copy, PartialEq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LibTab {
     Playlists,
     /// Every song saved to the library (`LIBRARY_SONGS`), as the website's Songs.
@@ -599,6 +599,9 @@ pub struct App {
     offline_play_pending: Option<offline_playlists::PendingPlay>,
     /// Albums, playlists and selections downloading now.
     download_runs: Vec<crate::backend::DownloadRun>,
+    /// Page snapshots reused by every frame; rebuilt only when their source data changes.
+    download_progress_snapshot: Arc<Vec<(String, f32)>>,
+    kept_downloaded_snapshot: Arc<Vec<String>>,
     /// Songs a playlist kept downloaded couldn't download as it caught up, this session:
     /// said once, not each time it tries them again.
     kept_failed: HashSet<String>,
@@ -639,6 +642,8 @@ pub struct App {
     sidebar_cache: Option<Vec<Card>>,
     /// Playlists kept at the top of the sidebar and Library › Playlists, last pinned first.
     pinned: Vec<String>,
+    /// Matching playlist row indices for the mini player's Add to playlist menu.
+    playlist_picker_cache: Option<collections::PlaylistPickerCache>,
 
     // playback
     /// Where long tracks (podcast episodes, mixes) were left, to pick up from there.
@@ -667,6 +672,8 @@ pub struct App {
     log_volume: bool,
     /// Pausing and playing again fade, rather than cut off and start at once.
     pause_fade: bool,
+    /// Keep playback going when the current output device is lost.
+    continue_on_device_loss: bool,
     /// Songs end where they go silent for good.
     skip_silence: bool,
     /// Music keeps the screen on and unlocked too, not only a video.
@@ -782,6 +789,10 @@ pub struct App {
     reactive_bg: bool,
     /// Bars along the bottom of now playing that move with the music (off unless switched on).
     visualizer: bool,
+    /// Whether spectrum DSP is currently useful on a visible, playing surface.
+    spectrum_running: bool,
+    /// Last visualizer preference seen by the visibility sync, including settings changes.
+    spectrum_setting: bool,
     /// Bright album art is darkened behind now playing and the pages, for the text over it.
     dim_bright: bool,
     /// Whether a mouse wheel's notches glide (#447). Touchpads scroll as before.
@@ -1020,6 +1031,25 @@ fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
 }
 
 impl App {
+    /// Keep the audio thread's spectrum work tied to surfaces that currently show it.
+    fn sync_spectrum(&mut self, ctx: &egui::Context) {
+        let equalizer = widgets::equalizer_shown(ctx);
+        let now_playing_visualizer = self.np_open
+            && self.current().is_some()
+            && !self.mini.busy()
+            && self.visualizer
+            && self.shown_video().is_none();
+        let running = !self.window_hidden
+            && !self.mini.busy()
+            && self.playing()
+            && (equalizer || now_playing_visualizer);
+        if running != self.spectrum_running || self.visualizer != self.spectrum_setting {
+            self.audio.set_spectrum(running);
+            self.spectrum_running = running;
+            self.spectrum_setting = self.visualizer;
+        }
+    }
+
     pub fn new(
         backend: Backend,
         audio: AudioHandle,
@@ -1170,6 +1200,8 @@ impl App {
             offline_playlist: None,
             offline_play_pending: None,
             download_runs: Vec::new(),
+            download_progress_snapshot: Arc::new(Vec::new()),
+            kept_downloaded_snapshot: Arc::new(Vec::new()),
             kept_failed: HashSet::new(),
             all_downloaded: HashMap::new(),
             picked_uploads: Default::default(),
@@ -1191,6 +1223,7 @@ impl App {
             switching_to: None,
             sidebar_cache: None,
             pinned: get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            playlist_picker_cache: None,
             resume: get("resume_points").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
             left_from: None,
             picked: false,
@@ -1209,6 +1242,7 @@ impl App {
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
             log_volume: get("log_volume").is_none_or(|v| v == "1"),
             pause_fade: get("pause_fade").is_none_or(|v| v == "1"),
+            continue_on_device_loss: get("continue_on_device_loss").is_some_and(|v| v == "1"),
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             keep_screen_on: get("keep_screen_on").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
@@ -1328,6 +1362,8 @@ impl App {
             classic_titlebar: get("classic_titlebar").is_some_and(|v| v == "1"),
             reactive_bg: get("reactive_bg").is_none_or(|v| v == "1"),
             visualizer: get("visualizer").is_some_and(|v| v == "1"),
+            spectrum_running: false,
+            spectrum_setting: get("visualizer").is_some_and(|v| v == "1"),
             dim_bright: get("dim_bright").is_none_or(|v| v == "1"),
             smooth_scroll: get("smooth_scroll").is_none_or(|v| v == "1"),
             seek_knob_always: get("seek_knob_always").is_some_and(|v| v == "1"),
@@ -1518,9 +1554,10 @@ impl App {
         jam::dev_hooks(&mut app);
         app.audio.set_normalize(app.normalize);
         app.set_gapless();
-        app.audio.set_spectrum(app.visualizer);
+        app.audio.set_spectrum(false);
         app.set_crossfade();
         app.audio.set_pause_fade(app.pause_fade);
+        app.audio.set_continue_on_device_loss(app.continue_on_device_loss);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
         app.audio.set_stereo(app.stereo);
@@ -1969,9 +2006,7 @@ impl eframe::App for App {
             }
             m.sync_modes(self.queue.shuffled(), self.queue.repeat);
         }
-        // No sleep while playing, and the screen stays on for a video on show: this song's
-        // (picture in picture keeps the last one's player for a song after it), or for
-        // any song with Settings › Playback › Keep the screen on while music plays.
+        // Other platforms still support sleep prevention while music or a video plays.
         let video = self.shown_video().is_some_and(|t| {
             self.video.as_ref().is_some_and(|(id, p)| *id == t.id && p.as_ref().is_some_and(|p| !p.failed()))
         });
@@ -2055,6 +2090,7 @@ impl eframe::App for App {
         self.tray_window(ctx, frame);
         self.sync_title(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
+        self.sync_spectrum(ctx);
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {
             self.drop_cover_clip(now);
@@ -2103,23 +2139,37 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         recognize::tick(self, ctx);
-        // Frame pacing: idle costs nothing. The background drifts slowly, so ~15 fps
-        // reads as smooth on pages; the now-playing view and a page showing the playing
-        // row's bars run at 30 fps, and the synced lyrics ask for 60 while they animate
-        // (the karaoke sweep must be smooth), or the screen's rate with "Lyrics at the
-        // screen's refresh rate" on. Each egui frame re-lays-out the UI, so frame rate is the main CPU cost.
+        // Frame pacing: idle costs nothing. Static now-playing needs only progress updates;
+        // active visuals and lyrics keep their animation rate. Each egui frame re-lays out the UI.
         let playing = self.playing();
+        let np_progress = theme::anim_bool_timed(ctx, "np-open", self.np_open && self.current().is_some(), self.look().app.np_open_secs).min(1.0);
+        let np_transition = (self.np_open && np_progress < 1.0) || (!self.np_open && np_progress > 0.0);
         if self.window_hidden {
             // In the tray or minimized: nothing to draw, only the player bookkeeping.
             if playing || self.buffering {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(1000));
             }
-        } else if self.np_open && playing && !self.mini.busy() {
+        } else if np_transition || (self.np_open && playing && !self.mini.busy() && {
+            let background = &self.look().background;
+            let lyrics = self.np_tab == NpTab::Lyrics && !self.no_lyrics();
+            let video = self.shown_video().is_some();
+            let visualizer = self.visualizer && !video;
+            let animated_background = background.np_motion
+                && (background.mode != crate::preset::BgMode::CoverStatic || background.layer.is_some());
+            let cover_transition = background.crossfade_secs > 0.0
+                && now < self.art_changed + f64::from(background.crossfade_delay + background.crossfade_secs);
+            lyrics
+                || video
+                || visualizer
+                || animated_background
+                || cover_transition
+                || self.cover_clip.as_ref().is_some_and(nowplaying::CoverClip::showing)
+        }) {
             pace::repaint_after(ctx, Duration::from_millis(33));
-        } else if playing && widgets::equalizer_shown(ctx) {
+        } else if playing && !self.np_open && !self.mini.busy() && widgets::equalizer_shown(ctx) {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
-        } else if playing && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
+        } else if playing && !self.np_open && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2147,17 +2197,20 @@ impl eframe::App for App {
         if self.window_hidden {
             return;
         }
+        self.sync_spectrum(&ctx);
         let screen = ctx.content_rect();
 
         self.sync_look();
         let look = self.look();
         // A spring's overshoot isn't for this: it would say "covered" before it is.
         let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), look.app.np_open_secs).min(1.0);
-        // The pages keep their mode while now playing slides over them. Now playing is dark;
-        // once it's most of the way up, so are the player bar and what opens over it.
+        // The pages keep their mode while now playing slides over them. The player
+        // bar adopts the mode of whichever view covers most of the window.
         theme::set_file_theme(&ctx, self.file_theme());
-        let light = self.light_pages(&ctx) && !self.fullscreen;
-        let bar_light = light && np < 0.5;
+        let pages_light = self.light_pages(&ctx);
+        let np_light = pages_light && look.now_playing.follow_appearance && !self.video_full;
+        let light = pages_light && (!self.fullscreen || np_light);
+        let bar_light = if np < 0.5 { light } else { np_light };
         theme::set_mode(&ctx, light);
         // The mini player, or nothing but the background while the window changes size.
         let layout = self.mini.layout(&ctx);
@@ -2181,15 +2234,6 @@ impl eframe::App for App {
         }
         let accent = self.accent_color();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("accent"), accent));
-        // How far each album or playlist being downloaded has got, for its cover's veil.
-        let progress: Arc<Vec<(String, f32)>> = Arc::new(self.download_runs.iter().filter(|r| !r.title.is_empty()).map(|r| (r.key.clone(), r.done as f32 / r.total.max(1) as f32)).collect());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("download-progress"), progress));
-        // The playlists kept downloaded, for the mark on their rows and cards.
-        let kept: Arc<Vec<String>> = Arc::new(match self.logged_in {
-            true => self.kept_downloaded.iter().cloned().chain(self.download_liked.then(|| lists::LIKED_MUSIC.to_owned())).collect(),
-            false => Vec::new(),
-        });
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("kept-downloaded"), kept));
         // The file can change with nothing else going on here.
         if self.accent_source == AccentSource::File {
             ctx.request_repaint_after(Duration::from_secs(2));
@@ -2242,6 +2286,34 @@ impl eframe::App for App {
             shell::background_clock(self, now);
         } else {
             shell::background(self, ui, screen, now);
+        }
+        // The snapshots are consumed by page widgets. Keep their allocations while the
+        // page is covered, then publish the latest state as soon as it is drawn again.
+        if !self.fullscreen && np < 1.0 {
+            let progress_matches = self.download_progress_snapshot.len()
+                == self.download_runs.iter().filter(|r| !r.title.is_empty()).count()
+                && self.download_progress_snapshot.iter().zip(self.download_runs.iter().filter(|r| !r.title.is_empty()))
+                    .all(|((key, done), run)| key == &run.key && *done == run.done as f32 / run.total.max(1) as f32);
+            if !progress_matches {
+                self.download_progress_snapshot = Arc::new(self.download_runs.iter().filter(|r| !r.title.is_empty())
+                    .map(|r| (r.key.clone(), r.done as f32 / r.total.max(1) as f32)).collect());
+            }
+            let kept_matches = if self.logged_in {
+                self.kept_downloaded_snapshot.len() == self.kept_downloaded.len() + usize::from(self.download_liked)
+                    && self.kept_downloaded_snapshot.iter().take(self.kept_downloaded.len()).eq(self.kept_downloaded.iter())
+                    && (!self.download_liked || self.kept_downloaded_snapshot.last().is_some_and(|id| id == lists::LIKED_MUSIC))
+            } else {
+                self.kept_downloaded_snapshot.is_empty()
+            };
+            if !kept_matches {
+                self.kept_downloaded_snapshot = Arc::new(if self.logged_in {
+                    self.kept_downloaded.iter().cloned().chain(self.download_liked.then(|| lists::LIKED_MUSIC.to_owned())).collect()
+                } else { Vec::new() });
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("download-progress"), Arc::clone(&self.download_progress_snapshot));
+                d.insert_temp(egui::Id::unique("kept-downloaded"), Arc::clone(&self.kept_downloaded_snapshot));
+            });
         }
         if !self.fullscreen && !covered {
             // The top of the window, down to the search box's row: what's on it comes after.
@@ -2439,7 +2511,7 @@ impl eframe::App for App {
         let under_bar = if self.fullscreen { 0.0 } else { self.bar_height() };
         pages::settings_sheet(self, &ctx, screen.with_max_y(screen.bottom() - under_bar));
         if np > 0.001 {
-            theme::set_mode(&ctx, false);
+            theme::set_mode(&ctx, np_light);
             nowplaying::overlay(self, &ctx, now);
         } else if self.cover_clip.is_some() || self.video.is_some() {
             // Now playing's closed, and its own cleanup only runs while it's drawn.
@@ -2544,6 +2616,7 @@ impl eframe::App for App {
         storage.set_string("normalize", self.normalize.key().to_owned());
         storage.set_string("log_volume", b(self.log_volume));
         storage.set_string("pause_fade", b(self.pause_fade));
+        storage.set_string("continue_on_device_loss", b(self.continue_on_device_loss));
         storage.set_string("skip_silence", b(self.skip_silence));
         storage.set_string("pick_up_queue", b(self.pick_up_queue));
         storage.set_string("resume_on_open", b(self.resume_on_open));

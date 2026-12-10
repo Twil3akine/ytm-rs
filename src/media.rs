@@ -64,7 +64,8 @@ impl Direct {
             return false;
         }
         let cmd = match ev {
-            MediaControlEvent::Pause | MediaControlEvent::Stop => AudioCmd::Pause,
+            MediaControlEvent::Pause => AudioCmd::MediaPause,
+            MediaControlEvent::Stop => AudioCmd::Pause,
             MediaControlEvent::Play => AudioCmd::Resume,
             MediaControlEvent::Toggle if self.audio.status.playing.load(Ordering::Relaxed) => AudioCmd::Pause,
             MediaControlEvent::Toggle => AudioCmd::Resume,

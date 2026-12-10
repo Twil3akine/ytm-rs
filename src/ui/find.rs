@@ -3,8 +3,8 @@
 //! removing. Explicit songs, when hidden, are left out here too.
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -52,49 +52,76 @@ pub struct ListFind {
     /// The last answer: looking through thousands of songs every frame shows.
     memo: RefCell<Option<Memo>>,
     /// The Library grid's last order, the same way: its sort, its cards and their order.
-    card_memo: RefCell<Option<(Sort, ListKey, Vec<usize>)>>,
+    card_memo: RefCell<Option<CardMemo>>,
+    revisions: RefCell<HashMap<Page, u64>>,
 }
 
 struct Memo {
     query: String,
     hide_explicit: bool,
     sort: Sort,
-    list: ListKey,
-    rows: Vec<usize>,
+    page: Page,
+    revision: u64,
+    has_plays: bool,
+    visible_total: usize,
+    active: bool,
+    rows: Arc<[usize]>,
 }
-
-/// Which songs, in which order: where they're kept, how many, and their ids (a row moved
-/// in place keeps the first two, and rows go by number).
-type ListKey = (usize, usize, u64);
-
-fn list_key(tracks: &[Track]) -> ListKey {
-    let mut ids = DefaultHasher::new();
-    for t in tracks {
-        t.id.hash(&mut ids);
-    }
-    (tracks.as_ptr() as usize, tracks.len(), ids.finish())
-}
+type CardMemo = (Sort, Page, u64, Arc<[usize]>);
 
 impl ListFind {
+    /// A page's backing list changed; the next lookup rebuilds its cached rows.
+    pub fn bump_revision(&self, page: &Page) -> u64 {
+        let mut revisions = self.revisions.borrow_mut();
+        let revision = revisions.entry(page.clone()).or_default();
+        *revision = revision.wrapping_add(1);
+        *revision
+    }
+
+    pub fn revision(&self, page: &Page) -> u64 {
+        self.revisions.borrow().get(page).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn has_plays(&self, tracks: &[Track]) -> bool { tracks.iter().any(|t| t.plays.is_some()) }
+
     /// The rows of `tracks` to show on `page`, in the order shown; `None` when it's
     /// neither narrowed nor sorted.
-    pub fn rows(&self, page: &Page, tracks: &[Track]) -> Option<Vec<usize>> {
+    #[cfg(test)]
+    pub fn rows(&self, page: &Page, tracks: &[Track]) -> Option<Arc<[usize]>> {
+        self.rows_with_rev(page, tracks, self.revision(page))
+    }
+
+    pub fn rows_with_rev(&self, page: &Page, tracks: &[Track], revision: u64) -> Option<Arc<[usize]>> {
         let asked = if self.page.as_ref() == Some(page) { self.query.as_str() } else { "" };
         let sort = self.sort(page);
-        if asked.trim().is_empty() && sort == Sort::Default && !(self.hide_explicit && tracks.iter().any(|t| t.explicit)) {
-            return None;
-        }
-        let list = list_key(tracks);
         let mut memo = self.memo.borrow_mut();
-        if let Some(m) = memo.as_ref().filter(|m| m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == sort && m.list == list) {
-            return Some(m.rows.clone());
+        if let Some(m) = memo.as_ref().filter(|m| m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == sort && m.page == *page && m.revision == revision) {
+            return m.active.then(|| m.rows.clone());
+        }
+        if asked.trim().is_empty() && sort == Sort::Default && !(self.hide_explicit && tracks.iter().any(|t| t.explicit)) {
+            let has_plays = tracks.iter().any(|t| t.plays.is_some());
+            let visible_total = tracks.len();
+            *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, page: page.clone(), revision, has_plays, visible_total, active: false, rows: Vec::<usize>::new().into() });
+            return None;
         }
         let query = fold(asked);
         let words: Vec<&str> = query.split_whitespace().collect();
+        let visible_total = tracks.iter().filter(|t| !(self.hide_explicit && t.explicit)).count();
         let mut rows: Vec<usize> = tracks.iter().enumerate().filter(|(_, t)| !(self.hide_explicit && t.explicit) && matches(t, &words)).map(|(i, _)| i).collect();
         sort_rows(&mut rows, tracks, sort);
-        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, list, rows: rows.clone() });
+        let has_plays = tracks.iter().any(|t| t.plays.is_some());
+        let rows: Arc<[usize]> = rows.into();
+        *memo = Some(Memo { query: asked.to_owned(), hide_explicit: self.hide_explicit, sort, page: page.clone(), revision, has_plays, visible_total, active: true, rows: rows.clone() });
         Some(rows)
+    }
+
+    pub fn has_plays_with_rev(&self, page: &Page, tracks: &[Track], revision: u64) -> bool {
+        let asked = if self.page.as_ref() == Some(page) { self.query.as_str() } else { "" };
+        if let Some(m) = self.memo.borrow().as_ref().filter(|m| m.page == *page && m.revision == revision && m.query == asked && m.hide_explicit == self.hide_explicit && m.sort == self.sort(page)) {
+            return m.has_plays;
+        }
+        tracks.iter().any(|t| t.plays.is_some())
     }
 
     /// All of `tracks` in the order `page` sorts them, for its Play button; `None` when
@@ -152,37 +179,39 @@ impl ListFind {
     }
 
     /// The Library grid on `page` in its sorted order, as indices into `cards`.
-    pub fn cards(&self, page: &Page, cards: &[Card]) -> Vec<usize> {
-        let mut rows: Vec<usize> = (0..cards.len()).collect();
+    #[cfg(test)]
+    pub fn cards(&self, page: &Page, cards: &[Card]) -> Arc<[usize]> {
+        self.cards_with_rev(page, cards, self.revision(page))
+    }
+
+    pub fn cards_with_rev(&self, page: &Page, cards: &[Card], revision: u64) -> Arc<[usize]> {
         let sort = self.sort(page);
-        if !matches!(sort, Sort::Title | Sort::TitleDesc) {
-            return rows;
-        }
-        let mut titles = DefaultHasher::new();
-        for c in cards {
-            c.title.hash(&mut titles);
-        }
-        let list = (cards.as_ptr() as usize, cards.len(), titles.finish());
         let mut memo = self.card_memo.borrow_mut();
-        if let Some((_, _, rows)) = memo.as_ref().filter(|(s, l, _)| *s == sort && *l == list) {
+        if let Some((_, _, _, rows)) = memo.as_ref().filter(|(s, p, r, _)| *s == sort && *p == *page && *r == revision) {
             return rows.clone();
         }
+        let mut rows: Vec<usize> = (0..cards.len()).collect();
         match sort {
             Sort::Title => rows.sort_by_cached_key(|&i| fold(&cards[i].title)),
-            _ => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&cards[i].title))),
+            Sort::TitleDesc => rows.sort_by_cached_key(|&i| std::cmp::Reverse(fold(&cards[i].title))),
+            _ => {}
         }
-        *memo = Some((sort, list, rows.clone()));
+        let rows: Arc<[usize]> = rows.into();
+        *memo = Some((sort, page.clone(), revision, rows.clone()));
         rows
     }
 
     /// The box, for a list of `tracks`, with how many match inside it: true when what's
     /// looked for changed.
-    pub fn show(&mut self, ui: &mut Ui, page: &Page, tracks: &[Track]) -> bool {
-        let total = tracks.iter().filter(|t| !(self.hide_explicit && t.explicit)).count();
+    pub fn show(&mut self, ui: &mut Ui, page: &Page, tracks: &[Track], revision: u64) -> bool {
         if self.page.as_ref() != Some(page) {
             self.page = Some(page.clone());
             self.query.clear();
         }
+        let total = self.memo.borrow().as_ref().filter(|m| m.page == *page && m.revision == revision && m.hide_explicit == self.hide_explicit).map_or_else(
+            || tracks.iter().filter(|t| !(self.hide_explicit && t.explicit)).count(),
+            |m| m.visible_total,
+        );
         if total < MIN_SONGS && self.query.is_empty() {
             return false;
         }
@@ -193,22 +222,16 @@ impl ListFind {
         icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 15.0, theme::text_dim());
         let clearable = !self.query.is_empty();
         let end = rect.right() - if clearable { 36.0 } else { 12.0 };
-        let count = self.searching(page).then(|| self.rows(page, tracks)).flatten().map(|s| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = s.len(), total = total), theme::regular(12.5), theme::text_faint()));
+        let count = self.searching(page).then(|| self.rows_with_rev(page, tracks, revision)).flatten().map(|s| ui.painter().layout_no_wrap(crate::tr!("ui-find-count", found = s.len(), total = total), theme::regular(12.5), theme::text_faint()));
         let count_w = count.as_ref().map_or(0.0, |g| g.size().x + 8.0);
         let inner = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 3.0), pos2((end - count_w).max(rect.left() + 60.0), rect.bottom() - 3.0));
         if let Some(g) = count {
-            let at = pos2(end - g.size().x, rect.center().y - g.size().y / 2.0);
+            let at = pos2(end - g.size().x, super::widgets::centered_galley_y(&g, rect.center().y));
             ui.painter().galley(at, g, theme::text_faint());
         }
         // In a child, so what comes after the box (the Sort button) isn't drawn over it.
-        let edit = ui.new_child(egui::UiBuilder::new().id_salt("find-field").max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center))).add(
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text(egui::RichText::new(crate::tr!("ui-find-list")).color(theme::text_faint()))
-                .font(theme::regular(14.0))
-                .frame(egui::Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .desired_width(inner.width()),
-        );
+        let edit = super::widgets::centered_singleline(ui, inner, &mut self.query, theme::regular(14.0), crate::tr!("ui-find-list"));
+        let edit = ui.new_child(egui::UiBuilder::new().id_salt("find-field").max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center))).add(edit);
         let mut changed = edit.changed();
         if clearable {
             let x = Rect::from_center_size(pos2(rect.right() - 19.0, rect.center().y), Vec2::splat(26.0));
@@ -277,6 +300,56 @@ fn fold(s: &str) -> String {
     s.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
+#[cfg(test)]
+mod perf_baselines {
+    use super::{ListFind, Sort};
+    use crate::model::{Card, Target, Track};
+    use crate::ui::{LibTab, Page};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn tracks(n: usize) -> Vec<Track> {
+        (0..n).map(|i| Track { id: format!("id-{i}"), title: format!("Song {i}"), explicit: i % 20 == 0, plays: (i % 3 == 0).then_some(i as u64), ..Default::default() }).collect()
+    }
+
+    #[test]
+    #[ignore = "manual release-mode performance baseline"]
+    fn list_find_baseline() {
+        let page = Page::Home;
+        for n in [10_000, 50_000] {
+            let data = tracks(n);
+            let find = ListFind { hide_explicit: true, ..Default::default() };
+            let start = Instant::now();
+            for _ in 0..50 { black_box(find.rows_with_rev(black_box(&page), black_box(&data), 1)); }
+            let miss = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..200 { black_box(find.rows_with_rev(black_box(&page), black_box(&data), 1)); }
+            let hit = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..200 { black_box(find.has_plays_with_rev(black_box(&page), black_box(&data), 1)); }
+            eprintln!("find rows n={n}: miss(50)={miss:?}, cache-hit(200)={hit:?} ({:?}/call), cached plays(200)={:?}", hit / 200, start.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-mode performance baseline"]
+    fn cards_baseline() {
+        for n in [10_000, 50_000] {
+            let cards: Vec<_> = (0..n).map(|i| Card { title: format!("Card {i}"), subtitle: String::new(), thumbs: vec![], target: Target::Album(i.to_string()), round: false, links: vec![], album: None }).collect();
+            let page = Page::Library(LibTab::Albums);
+            let mut find = ListFind::default();
+            find.set_sort(&page, Sort::Title);
+            let start = Instant::now();
+            for _ in 0..2 { black_box(find.cards_with_rev(black_box(&page), black_box(&cards), 1)); }
+            let miss = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100 { black_box(find.cards_with_rev(black_box(&page), black_box(&cards), 1)); }
+            let hit = start.elapsed();
+            eprintln!("find cards n={n}: miss(2)={miss:?}, cache-hit(100)={hit:?} ({:?}/call)", hit / 100);
+        }
+    }
+}
+
 /// The rows a Shift-click picks: from `from` to `to` in the order on screen (`shown`, or
 /// the whole list when that's `None`). Just `to` when `from` isn't on show.
 pub fn run(shown: Option<&[usize]>, from: usize, to: usize) -> Vec<usize> {
@@ -330,7 +403,7 @@ mod tests {
 
     fn find(query: &str) -> Option<Vec<usize>> {
         let f = ListFind { page: Some(Page::Playlist("a".into())), query: query.into(), ..Default::default() };
-        f.rows(&Page::Playlist("a".into()), &songs())
+        f.rows(&Page::Playlist("a".into()), &songs()).map(|rows| rows.to_vec())
     }
 
     #[test]
@@ -370,19 +443,66 @@ mod tests {
         tracks[2].explicit = true;
         let page = Page::Playlist("a".into());
         let mut f = ListFind { page: Some(page.clone()), query: String::new(), hide_explicit: true, ..Default::default() };
-        assert_eq!(f.rows(&page, &tracks), Some(vec![0, 1, 3]));
+        assert_eq!(f.rows(&page, &tracks).as_deref(), Some(&[0, 1, 3][..]));
         f.query = "daft".into();
-        assert_eq!(f.rows(&page, &tracks), Some(vec![0]));
+        assert_eq!(f.rows(&page, &tracks).as_deref(), Some(&[0][..]));
         // Another list's search doesn't apply, but hiding still does.
-        assert_eq!(f.rows(&Page::Playlist("b".into()), &tracks), Some(vec![0, 1, 3]));
-        assert_eq!(f.rows(&page, &songs()[..2]), Some(vec![0]));
+        assert_eq!(f.rows(&Page::Playlist("b".into()), &tracks).as_deref(), Some(&[0, 1, 3][..]));
+        f.bump_revision(&page);
+        assert_eq!(f.rows(&page, &songs()[..2]).as_deref(), Some(&[0][..]));
+    }
+
+    #[test]
+    fn cached_rows_and_play_column_follow_in_place_metadata_edits() {
+        let page = Page::Playlist("a".into());
+        let mut tracks = songs();
+        let find = ListFind { page: Some(page.clone()), query: String::new(), hide_explicit: true, ..Default::default() };
+        assert!(!find.has_plays(&tracks));
+        tracks[2].plays = Some(123);
+        assert!(find.has_plays(&tracks));
+        tracks[2].explicit = true;
+        find.bump_revision(&page);
+        assert_eq!(find.rows(&page, &tracks).as_deref(), Some(&[0, 1, 3][..]));
+    }
+
+    #[test]
+    fn cached_rows_follow_in_place_search_and_sort_edits() {
+        let page = Page::Playlist("a".into());
+        let mut tracks = songs();
+        let mut find = ListFind { page: Some(page.clone()), query: "daft".into(), ..Default::default() };
+        assert_eq!(find.rows(&page, &tracks).as_deref(), Some(&[0, 2][..]));
+        tracks[1].artists[0].name = "Daft Punk".into();
+        find.bump_revision(&page);
+        assert_eq!(find.rows(&page, &tracks).as_deref(), Some(&[0, 1, 2][..]));
+
+        find.query.clear();
+        find.set_sort(&page, Sort::Duration);
+        tracks[3].duration = Some(1);
+        find.bump_revision(&page);
+        assert_eq!(find.rows(&page, &tracks).as_deref(), Some(&[3, 0, 1, 2][..]));
+    }
+
+    #[test]
+    fn revision_bumps_invalidate_row_cache_and_hits_reuse_the_arc() {
+        let page = Page::Playlist("a".into());
+        let mut tracks = songs();
+        let find = ListFind { page: Some(page.clone()), query: "daft".into(), ..Default::default() };
+        let first = find.rows(&page, &tracks).unwrap();
+        let hit = find.rows(&page, &tracks).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &hit));
+
+        tracks[1].artists[0].name = "Daft Punk".into();
+        find.bump_revision(&page);
+        let changed = find.rows(&page, &tracks).unwrap();
+        assert_eq!(changed.as_ref(), &[0, 1, 2]);
+        assert!(!std::sync::Arc::ptr_eq(&first, &changed));
     }
 
     fn sorted(sort: Sort, query: &str, tracks: &[Track]) -> Option<Vec<usize>> {
         let page = Page::Playlist("a".into());
         let mut f = ListFind { page: Some(page.clone()), query: query.into(), ..Default::default() };
         f.set_sort(&page, sort);
-        f.rows(&page, tracks)
+        f.rows(&page, tracks).map(|rows| rows.to_vec())
     }
 
     #[test]
@@ -450,7 +570,7 @@ mod tests {
         assert_eq!(f.rows(&page, &songs()), None);
         assert!(!f.reordered(&page));
         f.hold(&page, false);
-        assert_eq!(f.rows(&page, &songs()), Some(vec![0, 3, 1, 2]));
+        assert_eq!(f.rows(&page, &songs()).as_deref(), Some(&[0, 3, 1, 2][..]));
     }
 
     #[test]
@@ -483,14 +603,15 @@ mod tests {
         let page = Page::Library(LibTab::Playlists);
         let mut f = ListFind::default();
         let mut cards = vec![card("chill"), card("Été"), card("bangers")];
-        assert_eq!(f.cards(&page, &cards), vec![0, 1, 2]);
+        assert_eq!(f.cards(&page, &cards).as_ref(), &[0, 1, 2]);
         f.set_sort(&page, Sort::Title);
-        assert_eq!(f.cards(&page, &cards), vec![2, 0, 1]);
+        assert_eq!(f.cards(&page, &cards).as_ref(), &[2, 0, 1]);
         f.set_sort(&page, Sort::TitleDesc);
-        assert_eq!(f.cards(&page, &cards), vec![1, 0, 2]);
+        assert_eq!(f.cards(&page, &cards).as_ref(), &[1, 0, 2]);
         // A renamed playlist isn't left in its old place.
         cards[1].title = "Aardvark".into();
-        assert_eq!(f.cards(&page, &cards), vec![0, 2, 1]);
+        f.bump_revision(&page);
+        assert_eq!(f.cards(&page, &cards).as_ref(), &[0, 2, 1]);
     }
 
     #[test]
@@ -500,6 +621,6 @@ mod tests {
         let cards = vec![card("Radiohead"), card("ABBA"), card("Zappa")];
         f.set_sort(&page, Sort::Title);
         assert_eq!(f.sort(&page), Sort::Title);
-        assert_eq!(f.cards(&page, &cards), vec![1, 0, 2]);
+        assert_eq!(f.cards(&page, &cards).as_ref(), &[1, 0, 2]);
     }
 }

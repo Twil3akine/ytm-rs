@@ -533,6 +533,7 @@ impl Cfg {
 struct Word {
     text: String,
     font: FontId,
+    galley: Arc<Galley>,
     start: f64,
     dur: f64,
     /// Zero-duration (line-synced) word: fades in instead of sweeping.
@@ -752,7 +753,8 @@ fn flow(fonts: &mut FontsView<'_>, toks: Vec<Tok>, font: &FontId, max_w: f32, li
                 let long = text.chars().count() > LONG_GROUP_CHARS;
                 let rtl_group = crate::bidi::has_rtl(&text);
                 let letters = !joining_script(&text) && !rtl_group;
-                let sizes: Vec<Vec2> = toks.iter().map(|t| text_size(fonts, &t.text, font) + vec2(spacing * t.text.chars().count() as f32, 0.0)).collect();
+                let galleys: Vec<Arc<Galley>> = toks.iter().map(|t| fonts.layout_no_wrap(t.text.clone(), font.clone(), Color32::WHITE)).collect();
+                let sizes: Vec<Vec2> = toks.iter().zip(&galleys).map(|(t, g)| g.size() + vec2(spacing * t.text.chars().count() as f32, 0.0)).collect();
                 let w: f32 = sizes.iter().map(|s| s.x).sum();
                 let sp = if pending_space { space_w } else { 0.0 };
                 pending_space = false;
@@ -768,7 +770,7 @@ fn flow(fonts: &mut FontsView<'_>, toks: Vec<Tok>, font: &FontId, max_w: f32, li
                 }
                 let gi = groups.len();
                 let first = words.len();
-                for (t, size) in toks.iter().zip(sizes) {
+                for ((t, size), galley) in toks.iter().zip(sizes).zip(galleys) {
                     if breakable && x > 0.0 && x + size.x > max_w {
                         row += 1;
                         x = 0.0;
@@ -777,6 +779,7 @@ fn flow(fonts: &mut FontsView<'_>, toks: Vec<Tok>, font: &FontId, max_w: f32, li
                     words.push(Word {
                         text: t.text.clone(),
                         font: font.clone(),
+                        galley,
                         start: t.start,
                         dur: t.dur,
                         line_synced: t.dur <= 0.0,
@@ -1218,6 +1221,10 @@ pub struct View {
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
     shown_pass: u64,
+    /// Reuse per-word glyph geometry between animation frames.
+    word_scratch: Vec<WordScratch>,
+    active_scratch: Vec<usize>,
+    sung_scratch: Vec<usize>,
 }
 
 /// Everything `Cfg::new` reads besides the listener's font, which is kept beside it.
@@ -1473,7 +1480,8 @@ impl View {
         }
         let scroll_time = t + cfg.scroll_offset;
         let user = f.now < self.user_until;
-        let mut active: Vec<usize> = Vec::new();
+        let mut active = std::mem::take(&mut self.active_scratch);
+        active.clear();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
         let mut new_lyric = jumped || (self.was_user && !user);
         self.was_user = user;
@@ -1543,14 +1551,17 @@ impl View {
             self.scrolls.clear();
             self.coast = 0.0;
             self.user_until = 0.0;
-            self.last_scroll = active.clone();
+            self.last_scroll.clear();
+            self.last_scroll.extend_from_slice(&active);
         } else if !user && !held && (new_lyric || !self.scroll_set) && lines_n > 0 {
             if active.is_empty() {
                 active.push(0);
             }
             let offset = view_h * cfg.target_ratio;
             let last = *active.last().unwrap();
-            let sung: Vec<usize> = active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i).collect();
+            let mut sung = std::mem::take(&mut self.sung_scratch);
+            sung.clear();
+            sung.extend(active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i));
             let anchor = sung
                 .iter()
                 .rev()
@@ -1594,7 +1605,9 @@ impl View {
                 self.scrolls.push(ScrollAnim { start: f.now, delta: top - self.scroll_top, active: last });
                 self.scroll_top = top;
             }
-            self.last_scroll = active.clone();
+            self.last_scroll.clear();
+            self.last_scroll.extend_from_slice(&active);
+            self.sung_scratch = sung;
         }
 
         // Reader scrolling.
@@ -1658,6 +1671,7 @@ impl View {
         // The latest line being sung: `active` runs ahead of the song for scrolling.
         let last_sung_now = (0..lines_n).rev().find(|&k| self.states[k].selected && t >= layout.blocks[k].start);
         let mut glow_work: Vec<GlowJob> = Vec::new();
+        let mut word_scratch = std::mem::take(&mut self.word_scratch);
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
 
         for o in &f.style.column_overlays {
@@ -2033,7 +2047,7 @@ impl View {
                         lit.glow = *c;
                     }
                     let tints = (b.colors.0, dim_tint);
-                    paint_words(&painter, &ctx, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, tints, atlas, &mut glow_work, (f.key, i, 0));
+                    paint_words(&painter, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, tints, atlas, &mut glow_work, &mut word_scratch, (f.key, i, 0));
                     for (k, d) in b.decos.iter().enumerate() {
                         let born = *self.deco_born.entry(d.id).or_insert(f.now);
                         let enter = ((f.now - born) / DECO_ENTRY).clamp(0.0, 1.0) as f32;
@@ -2049,21 +2063,22 @@ impl View {
                         let dxf = Xf { content: xf.content + vec2(0.0, -0.4 * font_size * (1.0 - e)), ..xf };
                         // Unsung words' alpha hides a decoration only on lines not being sung.
                         let a = e * opacity * if on { 1.0 } else { (dim / 0.05).min(1.0) };
+                        let ink = cfg.ink.unwrap_or(Color32::WHITE);
                         if d.pill {
                             let r = dxf.rect(d.rect);
                             let radius = (cfg.deco_rem() * scale).min(255.0) as u8;
-                            painter.rect(r, radius, theme::with_alpha(Color32::WHITE, 0.05 * a), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * a)), egui::StrokeKind::Inside);
+                            painter.rect(r, radius, theme::with_alpha(ink, 0.05 * a), egui::Stroke::new(1.0, theme::with_alpha(ink, 0.1 * a)), egui::StrokeKind::Inside);
                         }
                         match &d.body {
                             DecoBody::Timed { words, groups } => {
-                                paint_words(&painter, &ctx, &cfg, words, groups, &dxf, &lit, dim, a, tints, atlas, &mut glow_work, (f.key, i, k as u32 + 1));
+                                paint_words(&painter, &cfg, words, groups, &dxf, &lit, dim, a, tints, atlas, &mut glow_work, &mut word_scratch, (f.key, i, k as u32 + 1));
                             }
                             DecoBody::Text(text, font) => {
                                 let g = ctx.fonts_mut(|fv| deco_galley(fv, text.clone(), font.clone(), d.wrap, b.align));
                                 let pad = if d.roman { vec2(cfg.deco_rem() * 0.75 + 1.0, cfg.deco_rem() * 0.25 + 1.0) } else { Vec2::ZERO };
                                 // `--blyrics-translated-color`. Drawn through the line's transform
                                 // at the one laid-out size.
-                                paint_galley(&painter, &g, d.rect.min + pad, &dxf, theme::with_alpha(Color32::WHITE, DECO_ALPHA * a), atlas);
+                                paint_galley(&painter, &g, d.rect.min + pad, &dxf, theme::with_alpha(ink, DECO_ALPHA * a), atlas);
                             }
                         }
                     }
@@ -2096,6 +2111,8 @@ impl View {
         // the lit text they belong to by inserting at the recorded positions.
         self.glow.finish(&ctx, &painter, glow_work, atlas, ppp);
         fade_edges(&ctx, painter.layer_id(), first_shape, rect, cfg.size);
+        self.word_scratch = word_scratch;
+        self.active_scratch = active;
         self.menu_open = menu_open;
         Out { seek, animating, user_scrolling: user, active_h, copied }
     }
@@ -2625,12 +2642,15 @@ struct GlyphQuad {
     letters: usize,
 }
 
+type WordWobble = (f32, f32, f32);
+type WordScratch = (Vec<GlyphQuad>, Option<WordWobble>);
+
 /// A word's glyphs this frame, in content coordinates (before the line transform):
 /// letter floats applied, then the group's wobble. Laid out once, at the font's size,
 /// and scaled with the line: a second size would put a second copy of every glyph in
 /// the shared font atlas, which only ever grows.
-fn word_glyphs(ctx: &egui::Context, w: &Word, lit: &LitState, cfg: &Cfg, wob: Option<(f32, f32, f32)>, atlas: [usize; 2]) -> Vec<GlyphQuad> {
-    let g = ctx.fonts_mut(|fv| fv.layout_no_wrap(w.text.clone(), w.font.clone(), Color32::WHITE));
+fn word_glyphs(w: &Word, lit: &LitState, cfg: &Cfg, wob: Option<(f32, f32, f32)>, atlas: [usize; 2], out: &mut Vec<GlyphQuad>) {
+    let g = &w.galley;
     let n: usize = g.rows.iter().map(|r| r.row.glyphs.len()).sum();
     // From the line's start: until then its letters aren't at their resting scale yet.
     let waves = if w.letters && lit.live && lit.exit.is_none() && lit.t >= lit.line_start { Some(letter_waves(n, w.dur.max(0.0), cfg.wave.secs as f64)) } else { None };
@@ -2642,7 +2662,8 @@ fn word_glyphs(ctx: &egui::Context, w: &Word, lit: &LitState, cfg: &Cfg, wob: Op
     // Resting a little small until sung.
     let rest = if cfg.word_rest_scale < 1.0 && !w.line_synced { lerp(cfg.word_rest_scale, 1.0, EASE.at((e.max(0.0) / cfg.rise_secs) as f32)) } else { 1.0 };
     let bounce = cfg.bounce.filter(|_| lit.live && lit.exit.is_none() && !w.line_synced).map(|b| (word_bounce(e, &b, bounce_secs(&b, w)), b.side_em * ((e as f32 / bounce_secs(&b, w).max(0.01)).clamp(0.0, 1.0) * std::f32::consts::PI).sin()));
-    let mut out = Vec::with_capacity(n);
+    out.clear();
+    if out.capacity() < n { out.reserve(n); }
     let mut k = 0;
     for row in &g.rows {
         for gl in &row.row.glyphs {
@@ -2679,7 +2700,6 @@ fn word_glyphs(ctx: &egui::Context, w: &Word, lit: &LitState, cfg: &Cfg, wob: Op
             out.push(GlyphQuad { rect: r, uv: uvr, letter: idx, letters: n });
         }
     }
-    out
 }
 
 /// Draw a glyph quad, alpha following the lit gradient: 1 left of `a`, 0 right of `b`
@@ -2739,7 +2759,6 @@ fn lit_gradient(q: &Rect, letter: usize, letters: usize, word: Rect, look: &Word
 #[allow(clippy::too_many_arguments)]
 fn paint_words(
     painter: &egui::Painter,
-    ctx: &egui::Context,
     cfg: &Cfg,
     words: &[Word],
     groups: &[Group],
@@ -2750,12 +2769,13 @@ fn paint_words(
     tints: (Color32, Color32),
     atlas: [usize; 2],
     glow: &mut Vec<GlowJob>,
+    scratch: &mut Vec<WordScratch>,
     key: (u64, usize, u32),
 ) {
     let no_cut: [f32; 0] = [];
     let mut base = Mesh::with_texture(TextureId::default());
-    let mut per_word = Vec::with_capacity(words.len());
-    for w in words {
+    if scratch.len() < words.len() { scratch.resize_with(words.len(), || (Vec::new(), None)); }
+    for (wi, w) in words.iter().enumerate() {
         let gr = &groups[w.group];
         // Wobble: the group pops with its first word's timing (transform-origin: centre).
         let wob = if cfg.wobble && gr.wobbles && lit.live && lit.exit.is_none() {
@@ -2768,7 +2788,9 @@ fn paint_words(
         } else {
             None
         };
-        let quads = word_glyphs(ctx, w, lit, cfg, wob, atlas);
+        scratch[wi].1 = wob;
+        word_glyphs(w, lit, cfg, wob, atlas, &mut scratch[wi].0);
+        let quads = &scratch[wi].0;
         let dim_c = if w.bg { dim * cfg.bg_alpha } else { dim } * opacity;
         // A soft shadow: two faint copies, so it's no more than a little extra geometry.
         // On words not yet lit, in a theme that keeps it off lit ones.
@@ -2776,15 +2798,14 @@ fn paint_words(
         if let Some([down, a]) = cfg.word_shadow.filter(|_| shadowed) {
             let k = cfg.rem() / 10.0;
             for (d, part) in [(down * (1.0 - 0.4 * cfg.shadow_blur), 0.6), (down * (1.0 + 0.2 * cfg.shadow_blur), 0.4)] {
-                for q in &quads {
+                for q in quads {
                     push_quad(&mut base, xf.rect(q.rect.translate(vec2(0.0, d * k))), q.uv, theme::shade(a * part * opacity), &|_| 1.0, &no_cut);
                 }
             }
         }
-        for q in &quads {
+        for q in quads {
             push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(tints.1, dim_c), &|_| 1.0, &no_cut);
         }
-        per_word.push((quads, wob));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.
@@ -2806,7 +2827,8 @@ fn paint_words(
             words.iter().filter(|w| !w.line_synced && !w.bg && (w.pos.y - row).abs() <= 0.5).map(|w| w.start).fold(f64::INFINITY, f64::min)
         })
         .filter(|start| start.is_finite());
-    for (wi, (w, (quads, wob))) in words.iter().zip(per_word).enumerate() {
+    for (wi, (w, (quads, wob))) in words.iter().zip(scratch.iter()).enumerate() {
+        let wob = *wob;
         let look = word_look(w, lit, cfg);
         // The pill's background vocals stay on the dim layer for the line's whole life.
         // Gating only the sung rows left them briefly lit while their line exited, which
@@ -2838,7 +2860,7 @@ fn paint_words(
         let mut m = Mesh::with_texture(TextureId::default());
         let color = theme::with_alpha(tints.0, look.opacity * opacity);
         let mut screen_quads = Vec::with_capacity(quads.len());
-        for q in &quads {
+        for q in quads {
             let r = xf.rect(q.rect);
             let (alpha, cuts) = lit_gradient(&r, q.letter, q.letters, word_box, &look, w.letters, w.rtl);
             if let Some((width, stroke)) = cfg.stroke {
@@ -3642,7 +3664,7 @@ fn paint_instrumental(painter: &egui::Painter, glow: &mut Glow, ctx: &egui::Cont
     let rect = Rect::from_min_max(to_screen(pos2(0.0, 0.0)), to_screen(pos2(24.0, 24.0)));
     let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let note_tex = glow.note_texture(ctx, sz);
-    painter.image(note_tex, rect, full, theme::with_alpha(Color32::WHITE, dim));
+    painter.image(note_tex, rect, full, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim));
     if fill_a > 0.0 {
         // `feGaussianBlur stdDeviation=5` (viewBox units) at 0.6 under the fill.
         let sigma = 5.0 * sz as f32 / 24.0;

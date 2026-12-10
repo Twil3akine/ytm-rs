@@ -315,7 +315,7 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
     resp
 }
 
-/// A chip that fits a notch: white while `selected`.
+/// A chip that fits a notch: contrasting when selected.
 pub fn notch_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(12.5), Color32::PLACEHOLDER);
     let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + 22.0, NOTCH_BUTTON.y), Sense::click());
@@ -324,8 +324,9 @@ pub fn notch_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
     ui.painter().rect_filled(r, 7.0, theme::lerp_color(theme::glass(0.12 + 0.06 * h), theme::text(), s));
     super::widgets::focus_ring(ui, &resp, r, 7.0);
-    let fg = theme::lerp_color(theme::text(), Color32::from_gray(15), s);
-    ui.painter().galley(r.center() - text.size() / 2.0, text, fg);
+    let fg = theme::lerp_color(theme::text(), theme::on_text(), s);
+    let at = pos2(r.center().x - text.size().x / 2.0, super::widgets::centered_galley_y(&text, r.center().y));
+    ui.painter().galley(at, text, fg);
     resp
 }
 
